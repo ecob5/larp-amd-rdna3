@@ -430,6 +430,7 @@
         "setting.start_reason.no_update_hook": "sin enganche de la condición de actualización del gestor de ajustes",
         "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
         "setting.start_reason.resolution": "el juego crea su ventana y búferes a este tamaño una vez, al iniciar",
+        "setting.start_reason.xefg": "XeFG cambia la cadena de presentación",
         "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",
         "setting.subsurface_scatter_quality.label": "Dispersión subsuperficial",
         "setting.sync_interval.about": "Refrescos de pantalla por fotograma; fija la tasa solo con el límite de fotogramas en 0.",
@@ -562,6 +563,10 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "status.xefg_active": "XeFG está generando fotogramas a ×{0}.",
+        "status.xefg_fallback": "XeFG no pudo iniciarse. Consulta el registro.",
+        "status.xefg_starting": "XeFG está esperando la cadena de presentación.",
+        "status.xefg_waiting": "XeFG está esperando datos de fotograma válidos."
     }
 }

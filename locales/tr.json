@@ -429,6 +429,7 @@
         "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",
         "setting.start_reason.no_upscaler_or_reset": "DLSS ve FSR yok veya kare sıfırlama hook'u yok",
         "setting.start_reason.resolution": "oyun penceresini ve arka tamponlarını başlangıçta bir kez bu boyutta oluşturur",
+        "setting.start_reason.xefg": "XeFG’ye geçiş, takas zincirini değiştirir.",
         "setting.subsurface_scatter_quality.about": "Yüzey altı saçılım kalitesi (cilt vb.).",
         "setting.subsurface_scatter_quality.label": "Yüzey altı saçılım",
         "setting.sync_interval.about": "Kare başına ekran yenileme sayısı; yalnızca FPS sınırı 0 iken çalışır.",
@@ -561,6 +562,10 @@
         "status.taken_next_start": "Sonraki başlatmada uygulanır.",
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
-        "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor."
+        "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
+        "status.xefg_active": "XeFG {0}× ara kareler üretiyor.",
+        "status.xefg_fallback": "XeFG başlatılamadı. Ayrıntılar için günlüğe bakın.",
+        "status.xefg_starting": "XeFG takas zincirini bekliyor.",
+        "status.xefg_waiting": "XeFG geçerli kare verilerini bekliyor."
     }
 }

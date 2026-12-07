@@ -3179,7 +3179,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        if !crate::dlssfg::xefg_requested() && crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
@@ -14893,6 +14893,7 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    xefg: Option<crate::xefg::Presentation>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -17548,6 +17549,9 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            if let Some(xefg) = p.xefg.as_mut() {
+                xefg.before_resize();
+            }
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -17583,8 +17587,8 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
-        if !streamline
+        let streamline = !crate::dlssfg::xefg_requested() && crate::slfg::live();
+        if p.xefg.is_none() && !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -17679,6 +17683,10 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
+            if let Some(xefg) = p.xefg.as_mut() {
+                let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
+                crate::dlssfg::tag_xefg(xefg, copy, frame, [width, height], read_now || stretched);
+            }
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -17705,12 +17713,24 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
-                }
-                presented(p.swap_chain.Present(0, present_flags()));
-                if streamline {
-                    crate::slfg::after_present();
+                if let Some(xefg) = p.xefg.as_mut() {
+                    xefg.present_starting();
+                    let flags = present_flags();
+                    let mut result = p.swap_chain.Present(0, flags);
+                    if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
+                        result = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                    }
+                    let generated = xefg.presented(result == windows::Win32::Foundation::S_OK);
+                    crate::overlay::perf::presented_many(u64::from(generated));
+                    presented(result);
+                } else {
+                    if streamline {
+                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    }
+                    presented(p.swap_chain.Present(0, present_flags()));
+                    if streamline {
+                        crate::slfg::after_present();
+                    }
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -17810,25 +17830,38 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
-                }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let requested_xefg = crate::dlssfg::xefg_requested();
+            let xefg = if requested_xefg {
+                crate::xefg::Presentation::create(&factory, &self.device, queue, hwnd, &desc, self.is_amd() && !on_wine())
+            } else {
+                None
+            };
+            let (swap_chain, xefg) = if let Some((chain, presenter)) = xefg {
+                (chain, Some(presenter))
+            } else {
+                // With Streamline's frame generation: through its factory proxy
+                // and on its queue proxy, so the swap chain is its proxy.
+                let proxied = if requested_xefg { None } else { crate::slfg::swap_chain_factory(&factory) };
+                let proxied = proxied.map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                let swap_chain = match proxied {
+                    Some(Ok(swap_chain)) => {
+                        crate::slfg::swap_chain_made(true, None);
+                        swap_chain
+                    }
+                    Some(Err(e)) => {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                    None => factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
-                }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                        .cast::<IDXGISwapChain3>()?,
+                };
+                (swap_chain, None)
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -17879,6 +17912,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                xefg,
                 width,
                 height,
                 format,

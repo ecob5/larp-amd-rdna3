@@ -428,6 +428,7 @@
         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",
+        "setting.start_reason.xefg": "Przełączenie na XeFG lub z XeFG zmienia łańcuch prezentacji.",
         "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra i podobne).",
         "setting.subsurface_scatter_quality.label": "Rozpraszanie podpowierzchniowe",
         "setting.sync_interval.about": "Liczba odświeżeń ekranu na klatkę; ustala liczbę klatek tylko wtedy, gdy limit klatek wynosi 0.",
@@ -560,6 +561,10 @@
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
-        "status.waits_frame_reset": "Oczekuje na reset klatki gry."
+        "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
+        "status.xefg_active": "XeFG {0}× generuje klatki pośrednie.",
+        "status.xefg_fallback": "Nie udało się uruchomić XeFG. Szczegóły są w dzienniku.",
+        "status.xefg_starting": "XeFG czeka na łańcuch prezentacji.",
+        "status.xefg_waiting": "XeFG czeka na prawidłowe dane klatki."
     }
 }

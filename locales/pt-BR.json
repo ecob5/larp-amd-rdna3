@@ -428,6 +428,7 @@
         "setting.start_reason.no_update_hook": "sem hook da condição de atualização do gerenciador de configurações",
         "setting.start_reason.no_upscaler_or_reset": "não há DLSS nem FSR, ou não há hook de reinício de quadros do jogo",
         "setting.start_reason.resolution": "o jogo cria a janela e os back buffers neste tamanho uma vez, na inicialização",
+        "setting.start_reason.xefg": "XeFG altera a cadeia de apresentação",
         "setting.subsurface_scatter_quality.about": "Qualidade do espalhamento subsuperficial (pele e semelhantes).",
         "setting.subsurface_scatter_quality.label": "Espalhamento subsuperficial",
         "setting.sync_interval.about": "Atualizações de tela por quadro; define a taxa de quadros somente enquanto o limite de taxa de quadros é 0.",
@@ -560,6 +561,10 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
-        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
+        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+        "status.xefg_active": "XeFG está gerando quadros a {0}×.",
+        "status.xefg_fallback": "XeFG não pôde iniciar. Consulte o log.",
+        "status.xefg_starting": "XeFG está aguardando a cadeia de apresentação.",
+        "status.xefg_waiting": "XeFG está aguardando dados de quadro válidos."
     }
 }

@@ -426,6 +426,7 @@
     "setting.start_reason.no_update_hook": "нет хука обновления менеджера настроек",
     "setting.start_reason.no_upscaler_or_reset": "нет DLSS/FSR или нет хука сброса кадра",
     "setting.start_reason.resolution": "игра создаёт окно и буферы этого размера 1 раз при запуске",
+    "setting.start_reason.xefg": "при переходе на XeFG или с него меняется цепочка буферов",
     "setting.subsurface_scatter_quality.about": "Качество подповерхностного рассеивания (кожа и др.).",
     "setting.subsurface_scatter_quality.label": "Рассеивание кожи (SSS)",
     "setting.sync_interval.about": "Интервал вертикальной синхронизации; ограничивает FPS только при лимите FPS = 0.",
@@ -558,6 +559,10 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "status.xefg_active": "Генерация кадров XeFG активна ({0}x).",
+    "status.xefg_fallback": "XeFG недоступна, кадры выводятся без генерации.",
+    "status.xefg_starting": "Цепочка буферов XeFG ещё не инициализирована.",
+    "status.xefg_waiting": "XeFG ожидает совместимые данные от апскейлера."
   }
 }

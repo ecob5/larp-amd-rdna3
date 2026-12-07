@@ -432,6 +432,7 @@
         "setting.start_reason.no_update_hook": "aucun hook sur la condition de mise à jour des paramètres",
         "setting.start_reason.no_upscaler_or_reset": "ni DLSS ni FSR actif, ou aucun hook de réinitialisation d'image",
         "setting.start_reason.resolution": "le titre crée sa fenêtre et ses tampons arrière à cette taille une fois au démarrage",
+        "setting.start_reason.xefg": "Activer ou désactiver XeFG change la chaîne de présentation.",
         "setting.subsurface_scatter_quality.about": "Qualité de la diffusion sous-surfacique (peau, etc.).",
         "setting.subsurface_scatter_quality.label": "Diffusion sous-surf.",
         "setting.sync_interval.about": "Rafraîchissements par image ; n'agit sur les IPS que si la limite est à 0.",
@@ -564,6 +565,10 @@
         "status.taken_next_start": "Pris en compte au prochain démarrage.",
         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
         "status.upscaler_missing": "{0} indisponible : {1}.",
-        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre."
+        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre.",
+        "status.xefg_active": "XeFG {0}× génère des images intermédiaires.",
+        "status.xefg_fallback": "XeFG n’a pas pu démarrer. Consultez le journal pour les détails.",
+        "status.xefg_starting": "XeFG attend la chaîne de présentation.",
+        "status.xefg_waiting": "XeFG attend des données d’image valides."
     }
 }

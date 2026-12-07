@@ -138,6 +138,10 @@ fn session(t: u32) -> u32 {
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::xefg::ready() {
+        let generated = crate::xefg::generated_each();
+        return if generated > 0 { (generated + 1, "XeFG", false, false) } else { (0, "", false, false) };
+    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
@@ -159,7 +163,11 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
-    PRESENTS.fetch_add(1, Ordering::Relaxed);
+    presented_many(1);
+}
+
+pub(crate) fn presented_many(count: u64) {
+    PRESENTS.fetch_add(count, Ordering::Relaxed);
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before

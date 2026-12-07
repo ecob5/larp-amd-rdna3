@@ -180,8 +180,13 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 XeFG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+const XEFG: u32 = 5;
+
+pub(crate) fn xefg_requested() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == XEFG
+}
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -263,6 +268,9 @@ fn chosen() -> Generator {
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
+    if xefg_requested() {
+        return Err("XeFG uses its own swap chain".to_owned());
+    }
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
@@ -279,16 +287,16 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
-    wanted().1
+    if xefg_requested() && crate::xefg::ready() { count.min(1) } else { wanted().1 }
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeFG; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=XEFG)) => n,
             _ => 0,
         },
         Relaxed,
@@ -301,6 +309,9 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if xefg_requested() {
+        return crate::xefg::status();
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -355,6 +366,9 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if xefg_requested() {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
@@ -922,8 +936,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // The proxy swap chains tag the same copies.
+    if generated_each() == 0 && !((crate::slfg::live() || crate::xefg::ready()) && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1131,6 +1145,65 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+}
+
+/// Consume the inputs from the upscaler dispatch that was actually submitted.
+pub(crate) fn tag_xefg(
+    presenter: &mut crate::xefg::Presentation,
+    list: &HostList,
+    frame: u64,
+    output: [u32; 2],
+    plain: bool,
+) {
+    let inputs = held(&SUBMITTED).take();
+    let view = inputs.as_ref().filter(|_| asked() > 0 && !plain).and_then(|input| {
+        if !input.depth_inverted || input.vectors_jittered || input.vectors_size != input.render
+            || input.vectors_at_output
+            || !input.render.into_iter().zip(output).all(|(render, out)| render > 0 && render <= out)
+        {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Relaxed) {
+                tracing::warn!(
+                    render = ?input.render, motion = ?input.vectors_size, ?output,
+                    inverted = input.depth_inverted, jittered = input.vectors_jittered,
+                    at_output = input.vectors_at_output, "XeFG: incompatible depth or motion vectors"
+                );
+            }
+            return None;
+        }
+        let flatten = |matrix: M4| std::array::from_fn(|i| matrix[i / 4][i % 4] as f32);
+        let view = input.camera.as_ref().and_then(|camera| View::of(camera, input));
+        if let Some(view) = view {
+            Some((flatten(view.from_world), flatten(view.to_clip)))
+        } else {
+            // Full-screen motion vectors already carry camera motion. Use the
+            // dispatch's projection if a matching viewport pose isn't available.
+            crate::xefg::dispatch_matrices(input.render, input.planes, input.fov)
+        }
+    });
+    let Some((inputs, (view, projection))) = inputs.zip(view) else {
+        presenter.before_present(&list.list, frame, None);
+        return;
+    };
+
+    let textures = [&inputs.copies.depth, &inputs.copies.vectors];
+    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: the list is open. Both copies are left in INPUT_REST by the
+    // submitted dispatch, and the SDK returns them to their incoming state.
+    unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, INPUT_REST, copy_source))) };
+    presenter.before_present(&list.list, frame, Some(crate::xefg::Frame {
+        depth: textures[0],
+        motion: textures[1],
+        render: inputs.render,
+        view,
+        projection,
+        jitter: inputs.jitter.map(|v| v.clamp(-0.5, 0.5)),
+        motion_scale: inputs.vectors_scale,
+        reset: inputs.reset,
+    }));
+    // SAFETY: restore both textures for their next use by the upscaler.
+    unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, copy_source, INPUT_REST))) };
+    list.hold(Box::new(inputs.copies));
 }
 
 /// A list of ours and its allocator, our fence's value behind its last

@@ -74,6 +74,16 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        self.when_value(live, self.wanted)
+    }
+
+    fn when_value(&self, live: bool, candidate: Pick) -> When {
+        if self.def.target == Target::FrameGenerator {
+            let is_xefg = |pick: Pick| pick.is_some_and(|i| self.def.choices[i].text == "xefg");
+            if is_xefg(candidate) != is_xefg(self.running) {
+                return When::Start("switching to or from XeFG changes the swap chain");
+            }
+        }
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
@@ -275,6 +285,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1307,6 +1318,23 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn switching_to_or_from_xefg_requires_a_restart() {
+        use super::*;
+
+        let def = SETTINGS.iter().find(|s| s.target == Target::FrameGenerator).unwrap();
+        let fsr = def.choices.iter().position(|choice| choice.text == "fsr");
+        let xefg = def.choices.iter().position(|choice| choice.text == "xefg");
+        assert!(fsr.is_some() && xefg.is_some());
+        let mut opt = Opt { def, wanted: xefg, running: fsr, queued: None, title: None, env: None };
+        assert!(matches!(opt.when(true), When::Start(_)));
+        assert_eq!(opt.when_value(true, fsr), When::Now);
+        opt.running = xefg;
+        assert_eq!(opt.when(true), When::Now);
+        assert!(matches!(opt.when_value(true, fsr), When::Start(_)));
+        assert!(matches!(opt.when_value(true, None), When::Start(_)));
+    }
+
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 

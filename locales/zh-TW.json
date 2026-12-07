@@ -431,6 +431,7 @@
         "setting.start_reason.no_update_hook": "未掛鉤設定管理員的更新條件",
         "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 皆不可用，或未掛鉤遊戲幀重置",
         "setting.start_reason.resolution": "遊戲僅在啟動時依此尺寸建立視窗與後台緩衝區",
+        "setting.start_reason.xefg": "切換 XeFG 需要更換交換鏈",
         "setting.subsurface_scatter_quality.about": "次表面散射品質（皮膚等材質）。",
         "setting.subsurface_scatter_quality.label": "次表面散射",
         "setting.sync_interval.about": "每幀等待螢幕更新的次數；僅在幀率上限為 0 時生效。",
@@ -563,6 +564,10 @@
         "status.taken_next_start": "將在下次啟動時生效。",
         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待遊戲幀重置。"
+        "status.waits_frame_reset": "等待遊戲幀重置。",
+        "status.xefg_active": "XeFG 正在進行 {0} 倍畫格生成。",
+        "status.xefg_fallback": "XeFG 啟動失敗，詳情見執行記錄。",
+        "status.xefg_starting": "XeFG 正在等待交換鏈初始化。",
+        "status.xefg_waiting": "XeFG 正在等待有效的畫面資料。"
     }
 }

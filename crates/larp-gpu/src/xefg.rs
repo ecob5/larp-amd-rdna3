@@ -1,0 +1,613 @@
+//! Intel XeSS frame generation on larp's upscaler inputs.
+//! The Intel SDK ABI and swap-chain setup are adapted from ReVIctory's
+//! GPL-3.0-or-later XeFG integration, based on eikkapine/jaxe efc43eac.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
+};
+
+use windows::core::{GUID, Interface};
+
+const FG_DLL: &str = "libxess_fg.dll";
+const XELL_DLL: &str = "libxell.dll";
+const SUCCESS: i32 = 0;
+
+// xefg_swapchain.h / xefg_swapchain_d3d12.h (XeSS SDK 3.0.2), xell.h.
+// The Windows AMD path requests one generated frame.
+const INTERPOLATED_FRAMES: u32 = 1;
+const INIT_INVERTED_DEPTH: u32 = 1 << 0;
+const RES_DEPTH: u32 = 1;
+const RES_MOTION_VECTOR: u32 = 2;
+const RV_ONLY_NOW: u32 = 1;
+const UI_MODE_NONE: u32 = 1;
+const LOG_WARNING: u32 = 2;
+const XELL_SIMULATION_START: u32 = 0;
+const XELL_SIMULATION_END: u32 = 1;
+const XELL_RENDERSUBMIT_START: u32 = 2;
+const XELL_RENDERSUBMIT_END: u32 = 3;
+const XELL_PRESENT_START: u32 = 4;
+const XELL_PRESENT_END: u32 = 5;
+
+#[repr(C)]
+struct InitParams {
+    application_swap_chain: *mut c_void,
+    init_flags: u32,
+    max_interpolated_frames: u32,
+    creation_node_mask: u32,
+    visible_node_mask: u32,
+    temp_buffer_heap: *mut c_void,
+    buffer_heap_offset: u64,
+    temp_texture_heap: *mut c_void,
+    texture_heap_offset: u64,
+    pipeline_library: *mut c_void,
+    ui_mode: u32,
+}
+
+#[repr(C)]
+struct ResourceData {
+    kind: u32,
+    validity: u32,
+    base: [u32; 2],
+    size: [u32; 2],
+    resource: *mut c_void,
+    incoming_state: i32,
+}
+
+#[repr(C)]
+struct FrameConstants {
+    view: [f32; 16],
+    projection: [f32; 16],
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    reset_history: u32,
+    frame_render_time: f32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PresentStatus {
+    frames_presented: u32,
+    frame_gen_result: i32,
+    is_frame_gen_enabled: u32,
+}
+
+#[repr(C)]
+struct SleepParams {
+    minimum_interval_us: u32,
+    /// Bit 0: latency reduction on.
+    bits: u32,
+}
+
+const _: () = assert!(size_of::<InitParams>() == 72);
+const _: () = assert!(size_of::<ResourceData>() == 40);
+const _: () = assert!(size_of::<FrameConstants>() == 152);
+
+type Handle = *mut c_void;
+type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
+
+struct Module(usize);
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: this owns one LoadLibraryExW reference.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0 as _) };
+    }
+}
+
+struct Api {
+    _fg_module: Module,
+    _xell_module: Module,
+    create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    set_logging: unsafe extern "C" fn(Handle, u32, LogFn, *mut c_void) -> i32,
+    set_latency: unsafe extern "C" fn(Handle, Handle) -> i32,
+    init_from_desc: unsafe extern "C" fn(
+        Handle,
+        HWND,
+        *const DXGI_SWAP_CHAIN_DESC1,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *const InitParams,
+    ) -> i32,
+    swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
+    set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
+    tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
+    tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
+    set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
+    last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
+    xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
+    xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
+}
+
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+/// Loads Intel's frame generation and latency reduction from the launcher directory.
+fn load(dir: &Path) -> Result<Api, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
+    };
+    let open = |name: &str| -> Result<_, String> {
+        let path = std::path::absolute(dir.join(name)).map_err(|e| e.to_string())?;
+        if !path.is_file() {
+            return Err(format!("no {name} in {}", dir.display()));
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; its own folder and System32 only.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(format!(
+                "{name} did not load ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Module(module as usize))
+    };
+    let xell = open(XELL_DLL)?;
+    let fg = open(FG_DLL)?;
+    let find = |module: &Module, name: &CStr| {
+        // SAFETY: a loaded module and a NUL-terminated name.
+        unsafe { GetProcAddress(module.0 as _, name.as_ptr().cast()) }
+            .map(|f| f as *const c_void)
+            .ok_or_else(|| format!("no {} export", name.to_string_lossy()))
+    };
+    // SAFETY: the SDK's exports, with the signatures of its headers.
+    let api = unsafe {
+        use std::mem::transmute as t;
+        Api {
+            create: t(find(&fg, c"xefgSwapChainD3D12CreateContext")?),
+            set_logging: t(find(&fg, c"xefgSwapChainSetLoggingCallback")?),
+            set_latency: t(find(&fg, c"xefgSwapChainSetLatencyReduction")?),
+            init_from_desc: t(find(&fg, c"xefgSwapChainD3D12InitFromSwapChainDesc")?),
+            swap_chain_ptr: t(find(&fg, c"xefgSwapChainD3D12GetSwapChainPtr")?),
+            set_enabled: t(find(&fg, c"xefgSwapChainSetEnabled")?),
+            tag_resource: t(find(&fg, c"xefgSwapChainD3D12TagFrameResource")?),
+            tag_constants: t(find(&fg, c"xefgSwapChainTagFrameConstants")?),
+            set_present_id: t(find(&fg, c"xefgSwapChainSetPresentId")?),
+            last_status: t(find(&fg, c"xefgSwapChainGetLastPresentStatus")?),
+            destroy: t(find(&fg, c"xefgSwapChainDestroy")?),
+            xell_create: t(find(&xell, c"xellD3D12CreateContext")?),
+            xell_sleep_mode: t(find(&xell, c"xellSetSleepMode")?),
+            xell_marker: t(find(&xell, c"xellAddMarkerData")?),
+            xell_destroy: t(find(&xell, c"xellDestroyContext")?),
+            _fg_module: fg,
+            _xell_module: xell,
+        }
+    };
+    Ok(api)
+}
+
+unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
+    if message.is_null() {
+        return;
+    }
+    // SAFETY: the SDK passes a NUL-terminated message for this call.
+    let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    if level >= 3 {
+        tracing::warn!(%text, "XeSS frame generation");
+    } else {
+        tracing::info!(%text, "XeSS frame generation");
+    }
+}
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static READY: AtomicBool = AtomicBool::new(false);
+static INITIALIZATION_FAILED: AtomicBool = AtomicBool::new(false);
+static GENERATED: AtomicU32 = AtomicU32::new(0);
+
+fn sdk() -> Result<&'static Api, &'static str> {
+    API.get_or_init(|| {
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "could not find the LARP executable directory".to_owned())?
+            .join("xess");
+        load(&dir)
+    })
+    .as_ref()
+    .map_err(String::as_str)
+}
+
+pub(crate) fn ready() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
+pub(crate) fn generated_each() -> u32 {
+    GENERATED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn status() -> String {
+    let generated = generated_each();
+    let key = if INITIALIZATION_FAILED.load(Ordering::Acquire) {
+        "status.xefg_fallback"
+    } else if !ready() {
+        "status.xefg_starting"
+    } else if generated > 0 {
+        return larp_core::i18n::format("status.xefg_active", &[&(generated + 1)]);
+    } else {
+        "status.xefg_waiting"
+    };
+    larp_core::i18n::text(key).to_owned()
+}
+
+/// Rebuild the unjittered, reverse-Z projection solely from the upscaler
+/// dispatch when the game hasn't published a matching viewport pose.
+pub(crate) fn dispatch_matrices(
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+) -> Option<([f32; 16], [f32; 16])> {
+    let near = planes[0].min(planes[1]);
+    let far = planes[0].max(planes[1]);
+    if !planes.iter().all(|p| !p.is_nan())
+        || !near.is_finite()
+        || near <= 0.0
+        || far <= near
+        || !(0.01..3.1).contains(&fov)
+        || render.contains(&0)
+    {
+        return None;
+    }
+    let sy = (fov * 0.5).tan().recip();
+    let sx = sy * render[1] as f32 / render[0] as f32;
+    let a = near / (far - near);
+    let b = near * (1.0 + a);
+    let view = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let projection = [
+        sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, a, -1.0, 0.0, 0.0, b, 0.0,
+    ];
+    Some((view, projection))
+}
+
+pub(crate) struct Frame<'a> {
+    pub depth: &'a ID3D12Resource,
+    pub motion: &'a ID3D12Resource,
+    pub render: [u32; 2],
+    pub view: [f32; 16],
+    pub projection: [f32; 16],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub reset: bool,
+}
+
+pub(crate) struct Presentation {
+    api: &'static Api,
+    fg: Handle,
+    xell: Handle,
+    enabled: bool,
+    id: u32,
+    last_frame: Option<u64>,
+    last_present: Option<Instant>,
+    logged_presents: bool,
+    logged_inputs: bool,
+    last_diagnostic: Option<(&'static str, i32)>,
+}
+
+// SAFETY: the host presenter mutex owns and serializes the SDK handles.
+unsafe impl Send for Presentation {}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        READY.store(false, Ordering::Release);
+        GENERATED.store(0, Ordering::Relaxed);
+        // SAFETY: these handles are owned here; the swap-chain reference is released first.
+        unsafe {
+            (self.api.destroy)(self.fg);
+            (self.api.xell_destroy)(self.xell);
+        }
+    }
+}
+
+impl Presentation {
+    pub(crate) fn create(
+        factory: &IDXGIFactory2,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+        supported: bool,
+    ) -> Option<(IDXGISwapChain3, Self)> {
+        if !supported {
+            tracing::warn!("XeFG: this backend is enabled for native Windows AMD adapters only");
+            INITIALIZATION_FAILED.store(true, Ordering::Release);
+            return None;
+        }
+        let proxy = Self::create_proxy(factory, device, queue, hwnd, desc);
+        INITIALIZATION_FAILED.store(proxy.is_none(), Ordering::Release);
+        proxy
+    }
+
+    fn create_proxy(
+        factory: &IDXGIFactory2,
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> Option<(IDXGISwapChain3, Self)> {
+        let api = sdk()
+            .map_err(|error| tracing::warn!(%error, "XeFG: runtime unavailable; using native presentation"))
+            .ok()?;
+        let mut xell = null_mut();
+        // SAFETY: live device; the SDK returns an owned XeLL context.
+        let code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
+        if code < SUCCESS || xell.is_null() {
+            tracing::warn!(
+                code,
+                "XeFG: XeLL context could not be created; using native presentation"
+            );
+            return None;
+        }
+        let sleep = SleepParams {
+            minimum_interval_us: 0,
+            bits: 1,
+        };
+        let mut fg = null_mut();
+        // SAFETY: the device and the XeLL context live through setup.
+        let code = unsafe {
+            let code = (api.xell_sleep_mode)(xell, &sleep);
+            if code >= SUCCESS {
+                (api.create)(device.as_raw(), &mut fg)
+            } else {
+                code
+            }
+        };
+        if code < SUCCESS || fg.is_null() {
+            tracing::warn!(
+                code,
+                "XeFG: device or low latency initialization failed; using native presentation"
+            );
+            // SAFETY: owned by this function until transferred to Presentation.
+            unsafe { (api.xell_destroy)(xell) };
+            return None;
+        }
+        let made = Self {
+            api,
+            fg,
+            xell,
+            enabled: false,
+            id: 1,
+            last_frame: None,
+            last_present: None,
+            logged_presents: false,
+            logged_inputs: false,
+            last_diagnostic: None,
+        };
+        let params = InitParams {
+            application_swap_chain: null_mut(),
+            init_flags: INIT_INVERTED_DEPTH,
+            max_interpolated_frames: INTERPOLATED_FRAMES,
+            creation_node_mask: 0,
+            visible_node_mask: 0,
+            temp_buffer_heap: null_mut(),
+            buffer_heap_offset: 0,
+            temp_texture_heap: null_mut(),
+            texture_heap_offset: 0,
+            pipeline_library: null_mut(),
+            ui_mode: UI_MODE_NONE,
+        };
+        let mut chain = null_mut();
+        // SAFETY: the API is loaded and owns its proxy; inputs are live native objects.
+        let code = unsafe {
+            (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+            let code = (api.set_latency)(fg, xell);
+            let code = if code >= SUCCESS {
+                (api.init_from_desc)(
+                    fg,
+                    hwnd,
+                    desc,
+                    null(),
+                    queue.as_raw(),
+                    factory.as_raw(),
+                    &params,
+                )
+            } else {
+                code
+            };
+            if code >= SUCCESS {
+                (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain)
+            } else {
+                code
+            }
+        };
+        if code < SUCCESS || chain.is_null() {
+            tracing::warn!(
+                code,
+                "XeFG: proxy swap chain initialization failed; using native presentation"
+            );
+            return None;
+        }
+        // SAFETY: SDK returned an owned COM reference.
+        let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
+        READY.store(true, Ordering::Release);
+        tracing::info!(
+            max_multiplier = INTERPOLATED_FRAMES + 1,
+            "XeFG: proxy swap chain initialized"
+        );
+        Some((proxy, made))
+    }
+
+    fn enable(&mut self, on: bool) -> bool {
+        if on == self.enabled {
+            return true;
+        }
+        // SAFETY: initialized context under the presenter mutex.
+        let code = unsafe { (self.api.set_enabled)(self.fg, u32::from(on)) };
+        if code == SUCCESS {
+            self.enabled = on;
+        } else {
+            self.diagnostic(if on { "enable" } else { "disable" }, code);
+        }
+        if !on {
+            self.last_frame = None;
+            GENERATED.store(0, Ordering::Relaxed);
+        }
+        code == SUCCESS
+    }
+
+    pub(crate) fn before_resize(&mut self) {
+        self.enable(false);
+        self.last_present = None;
+    }
+
+    pub(crate) fn before_present(
+        &mut self,
+        list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+        frame: u64,
+        input: Option<Frame<'_>>,
+    ) {
+        let now = Instant::now();
+        let interval = self
+            .last_present
+            .replace(now)
+            .map(|last| now.duration_since(last));
+        // SAFETY: marker IDs match the frame subsequently presented through this proxy.
+        unsafe {
+            for marker in [
+                XELL_SIMULATION_START,
+                XELL_SIMULATION_END,
+                XELL_RENDERSUBMIT_START,
+            ] {
+                (self.api.xell_marker)(self.xell, self.id, marker);
+            }
+        }
+        if let Some(input) = input {
+            let frame_ms = interval.map_or(0.0, |elapsed| elapsed.as_secs_f32() * 1000.0);
+            let tag = |kind, resource: &ID3D12Resource| ResourceData {
+                kind,
+                validity: RV_ONLY_NOW,
+                base: [0, 0],
+                size: input.render,
+                resource: resource.as_raw(),
+                incoming_state: D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+            };
+            let constants = FrameConstants {
+                view: input.view,
+                projection: input.projection,
+                jitter: input.jitter,
+                motion_scale: input.motion_scale,
+                reset_history: u32::from(
+                    input.reset
+                        || self.last_frame.and_then(|last| last.checked_add(1)) != Some(frame),
+                ),
+                frame_render_time: frame_ms,
+            };
+            // SAFETY: both textures are in COPY_SOURCE state and the caller
+            // holds a reference until this command list has executed.
+            let code = unsafe {
+                let mut code = (self.api.tag_resource)(
+                    self.fg,
+                    list.as_raw(),
+                    self.id,
+                    &tag(RES_DEPTH, input.depth),
+                );
+                if code >= SUCCESS {
+                    code = (self.api.tag_resource)(
+                        self.fg,
+                        list.as_raw(),
+                        self.id,
+                        &tag(RES_MOTION_VECTOR, input.motion),
+                    );
+                }
+                if code >= SUCCESS {
+                    code = (self.api.tag_constants)(self.fg, self.id, &constants);
+                }
+                code
+            };
+            if code == SUCCESS && self.enable(true) {
+                if !self.logged_inputs {
+                    tracing::info!(render = ?input.render, "XeFG: frame inputs accepted");
+                    self.logged_inputs = true;
+                }
+                self.last_frame = Some(frame);
+            } else {
+                if code != SUCCESS {
+                    self.diagnostic("frame inputs", code);
+                }
+                self.enable(false);
+            }
+        } else {
+            self.enable(false);
+        }
+        // SAFETY: matching frame ID for the previously tagged resources.
+        let code = unsafe {
+            (self.api.xell_marker)(self.xell, self.id, XELL_RENDERSUBMIT_END);
+            (self.api.set_present_id)(self.fg, self.id)
+        };
+        if code != SUCCESS {
+            self.diagnostic("present ID", code);
+            self.enable(false);
+        }
+    }
+
+    fn diagnostic(&mut self, operation: &'static str, code: i32) {
+        if self.last_diagnostic.is_none() {
+            tracing::warn!(operation, code, "XeFG: SDK returned a non-success result");
+            self.last_diagnostic = Some((operation, code));
+        }
+    }
+
+    pub(crate) fn present_starting(&mut self) {
+        // SAFETY: the next call is Present on this same swap chain.
+        unsafe { (self.api.xell_marker)(self.xell, self.id, XELL_PRESENT_START) };
+    }
+
+    pub(crate) fn presented(&mut self, success: bool) -> u32 {
+        let mut status = PresentStatus::default();
+        // SAFETY: the present attempt for this ID has returned.
+        let code = unsafe {
+            (self.api.xell_marker)(self.xell, self.id, XELL_PRESENT_END);
+            (self.api.last_status)(self.fg, &mut status)
+        };
+        self.id = self.id.wrapping_add(1).max(1);
+        let generated = if success
+            && code == SUCCESS
+            && status.frame_gen_result == SUCCESS
+            && status.is_frame_gen_enabled != 0
+        {
+            status
+                .frames_presented
+                .saturating_sub(1)
+                .min(INTERPOLATED_FRAMES)
+        } else {
+            0
+        };
+        GENERATED.store(generated, Ordering::Relaxed);
+        if self.enabled && code == SUCCESS && status.frame_gen_result < SUCCESS {
+            self.diagnostic("interpolation", status.frame_gen_result);
+            self.enable(false);
+        } else if self.enabled && code != SUCCESS {
+            self.diagnostic("present status", code);
+        }
+        if generated > 0 && !self.logged_presents {
+            tracing::info!(
+                frames_presented = status.frames_presented,
+                requested_multiplier = INTERPOLATED_FRAMES + 1,
+                "XeFG: SDK reported presented frames"
+            );
+            self.logged_presents = true;
+        }
+        generated
+    }
+}
