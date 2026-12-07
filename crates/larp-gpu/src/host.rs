@@ -17606,6 +17606,8 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // Consume each capture even if the frame will fall back to plain Present.
+        let hudless = p.xefg.as_ref().and_then(|_| crate::hudless::presented_for_xefg(texture));
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = swap_chain.GetCurrentBackBufferIndex();
@@ -17697,7 +17699,12 @@ impl Host {
             crate::cardzones::layer_close(list);
             if let Some(xefg) = p.xefg.as_mut() {
                 let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
-                crate::dlssfg::tag_xefg(xefg, copy, frame, [width, height], read_now || stretched);
+                let hudless = hudless.filter(|texture| {
+                    // The captured scene has to match the back buffer before any UI.
+                    let desc = texture.GetDesc();
+                    whole && desc.Width == u64::from(width) && desc.Height == height && desc.Format == format
+                });
+                crate::dlssfg::tag_xefg(xefg, copy, frame, [width, height], read_now || stretched, hudless);
             }
             copy.close();
             let flown = match slot {

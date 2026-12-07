@@ -27,10 +27,12 @@ const SUCCESS: i32 = 0;
 // The Windows AMD path requests one generated frame.
 const INTERPOLATED_FRAMES: u32 = 1;
 const INIT_INVERTED_DEPTH: u32 = 1 << 0;
+const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_NONE: u32 = 1;
+const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
@@ -121,6 +123,7 @@ struct Api {
     ) -> i32,
     swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
+    set_ui_composition: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
@@ -181,6 +184,9 @@ fn load(dir: &Path) -> Result<Api, String> {
             init_from_desc: t(find(&fg, c"xefgSwapChainD3D12InitFromSwapChainDesc")?),
             swap_chain_ptr: t(find(&fg, c"xefgSwapChainD3D12GetSwapChainPtr")?),
             set_enabled: t(find(&fg, c"xefgSwapChainSetEnabled")?),
+            set_ui_composition: find(&fg, c"xefgSwapChainSetUiCompositionState")
+                .ok()
+                .map(|f| t(f)),
             tag_resource: t(find(&fg, c"xefgSwapChainD3D12TagFrameResource")?),
             tag_constants: t(find(&fg, c"xefgSwapChainTagFrameConstants")?),
             set_present_id: t(find(&fg, c"xefgSwapChainSetPresentId")?),
@@ -231,6 +237,16 @@ fn sdk() -> Result<&'static Api, &'static str> {
 
 pub(crate) fn ready() -> bool {
     READY.load(Ordering::Acquire)
+}
+
+pub(crate) fn hudless_wanted() -> bool {
+    ready()
+        && crate::dlssfg::xefg_requested()
+        && crate::dlssfg::asked_count() != 0
+        && API.get().is_some_and(|api| {
+            api.as_ref()
+                .is_ok_and(|api| api.set_ui_composition.is_some())
+        })
 }
 
 pub(crate) fn generated_each() -> u32 {
@@ -285,12 +301,50 @@ pub(crate) fn dispatch_matrices(
 pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub motion: &'a ID3D12Resource,
+    pub hudless: Option<(&'a ID3D12Resource, [u32; 2])>,
     pub render: [u32; 2],
     pub view: [f32; 16],
     pub projection: [f32; 16],
     pub jitter: [f32; 2],
     pub motion_scale: [f32; 2],
     pub reset: bool,
+}
+
+// On a rejected toggle, keep the last known SDK state and retry on the next frame.
+fn update_ui_composition(
+    current: &mut bool,
+    wanted: bool,
+    set: impl FnOnce(bool) -> bool,
+) -> Option<bool> {
+    if *current == wanted {
+        return Some(false);
+    }
+    if !set(wanted) {
+        return None;
+    }
+    *current = wanted;
+    Some(true)
+}
+
+#[cfg(test)]
+#[test]
+fn hud_composition_follows_input_and_retries_a_failed_toggle() {
+    let mut enabled = false;
+    assert_eq!(
+        update_ui_composition(&mut enabled, false, |_| unreachable!()),
+        Some(false)
+    );
+    assert_eq!(
+        update_ui_composition(&mut enabled, true, |on| on),
+        Some(true)
+    );
+    assert_eq!(update_ui_composition(&mut enabled, false, |_| false), None);
+    assert!(enabled);
+    assert_eq!(
+        update_ui_composition(&mut enabled, false, |on| !on),
+        Some(true)
+    );
+    assert!(!enabled);
 }
 
 #[derive(Default)]
@@ -483,6 +537,7 @@ pub(crate) struct Presentation {
     fence: ID3D12Fence,
     completion: Completion,
     enabled: bool,
+    ui_composition: bool,
     id: u32,
     last_frame: Option<u64>,
     last_present: Option<Instant>,
@@ -579,6 +634,7 @@ impl Presentation {
             fence,
             completion: Completion::default(),
             enabled: false,
+            ui_composition: false,
             id: 1,
             last_frame: None,
             last_present: None,
@@ -597,7 +653,11 @@ impl Presentation {
             temp_texture_heap: null_mut(),
             texture_heap_offset: 0,
             pipeline_library: null_mut(),
-            ui_mode: UI_MODE_NONE,
+            ui_mode: if api.set_ui_composition.is_some() {
+                UI_MODE_BACKBUFFER_HUDLESS
+            } else {
+                UI_MODE_NONE
+            },
         };
         let mut chain = null_mut();
         // SAFETY: the API is loaded and owns its proxy; inputs are live native objects.
@@ -747,14 +807,36 @@ impl Presentation {
         }
         if let Some(input) = input {
             let frame_ms = interval.map_or(0.0, |elapsed| elapsed.as_secs_f32() * 1000.0);
-            let tag = |kind, resource: &ID3D12Resource| ResourceData {
+            let tag = |kind, resource: &ID3D12Resource, size| ResourceData {
                 kind,
                 validity: RV_ONLY_NOW,
                 base: [0, 0],
-                size: input.render,
+                size,
                 resource: resource.as_raw(),
                 incoming_state: D3D12_RESOURCE_STATE_COPY_SOURCE.0,
             };
+            // RV_ONLY_NOW records a copy of the HUD-less texture on this list.
+            let has_hudless = input.hudless.is_some_and(|(resource, size)| {
+                // SAFETY: the caller transitioned and retained this texture for the list.
+                let code = unsafe {
+                    (self.api.tag_resource)(
+                        self.fg,
+                        list.as_raw(),
+                        self.id,
+                        &tag(RES_HUDLESS_COLOR, resource, size),
+                    )
+                };
+                if code != SUCCESS {
+                    self.diagnostic("HUD-less input", code);
+                }
+                code == SUCCESS
+            });
+            let ui_changed = update_ui_composition(&mut self.ui_composition, has_hudless, |on| {
+                // SAFETY: the initialized SDK context is exclusively owned here.
+                self.api
+                    .set_ui_composition
+                    .is_some_and(|set| unsafe { set(self.fg, u32::from(on)) == SUCCESS })
+            });
             let constants = FrameConstants {
                 view: input.view,
                 projection: input.projection,
@@ -762,6 +844,7 @@ impl Presentation {
                 motion_scale: input.motion_scale,
                 reset_history: u32::from(
                     input.reset
+                        || ui_changed == Some(true)
                         || self.last_frame.and_then(|last| last.checked_add(1)) != Some(frame),
                 ),
                 frame_render_time: frame_ms,
@@ -773,14 +856,14 @@ impl Presentation {
                     self.fg,
                     list.as_raw(),
                     self.id,
-                    &tag(RES_DEPTH, input.depth),
+                    &tag(RES_DEPTH, input.depth, input.render),
                 );
                 if code >= SUCCESS {
                     code = (self.api.tag_resource)(
                         self.fg,
                         list.as_raw(),
                         self.id,
-                        &tag(RES_MOTION_VECTOR, input.motion),
+                        &tag(RES_MOTION_VECTOR, input.motion, input.render),
                     );
                 }
                 if code >= SUCCESS {
@@ -788,7 +871,7 @@ impl Presentation {
                 }
                 code
             };
-            if code == SUCCESS && self.enable(true) {
+            if code == SUCCESS && ui_changed.is_some() && self.enable(true) {
                 if !self.logged_inputs {
                     tracing::info!(render = ?input.render, "XeFG: frame inputs accepted");
                     self.logged_inputs = true;
@@ -797,6 +880,11 @@ impl Presentation {
             } else {
                 if code != SUCCESS {
                     self.diagnostic("frame inputs", code);
+                }
+                if ui_changed.is_none() {
+                    tracing::debug!(
+                        "XeFG: UI composition toggle failed; skipping interpolation for this frame"
+                    );
                 }
                 self.enable(false);
             }

@@ -1154,6 +1154,7 @@ pub(crate) fn tag_xefg(
     frame: u64,
     output: [u32; 2],
     plain: bool,
+    hudless: Option<std::sync::Arc<ID3D12Resource>>,
 ) {
     let inputs = held(&SUBMITTED).take();
     let view = inputs.as_ref().filter(|_| asked() > 0 && !plain).and_then(|input| {
@@ -1191,9 +1192,17 @@ pub(crate) fn tag_xefg(
     // SAFETY: the list is open. Both copies are left in INPUT_REST by the
     // submitted dispatch, and the SDK returns them to their incoming state.
     unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, INPUT_REST, copy_source))) };
+    let hudless = hudless.filter(|_| crate::xefg::hudless_wanted());
+    if let Some(texture) = hudless.as_deref() {
+        // SAFETY: HUD capture leaves its reserved texture in COPY_DEST on this queue.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, copy_source)]);
+        }
+    }
     presenter.before_present(&list.list, frame, Some(crate::xefg::Frame {
         depth: textures[0],
         motion: textures[1],
+        hudless: hudless.as_deref().map(|texture| (texture, output)),
         render: inputs.render,
         view,
         projection,
@@ -1201,6 +1210,13 @@ pub(crate) fn tag_xefg(
         motion_scale: inputs.vectors_scale,
         reset: inputs.reset,
     }));
+    if let Some(texture) = hudless {
+        // SAFETY: restore the capture state and retain the pool reservation until the list is retired.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&texture, copy_source, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        list.hold(Box::new(texture));
+    }
     // SAFETY: restore both textures for their next use by the upscaler.
     unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, copy_source, INPUT_REST))) };
     list.hold(Box::new(inputs.copies));
