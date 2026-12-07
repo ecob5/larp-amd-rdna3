@@ -14907,6 +14907,16 @@ struct Presenter {
     meter: Meter,
 }
 
+/// Keep the presenter and the resources held by its command lists until shutdown completes.
+pub(super) fn retire_presenter<T>(
+    presenter: &mut Option<T>,
+    shutdown: impl FnOnce(&mut T) -> Option<()>,
+) -> Option<()> {
+    shutdown(presenter.as_mut()?)?;
+    *presenter = None;
+    Some(())
+}
+
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
 /// time and its share of counters, some of which the lines below take
 /// every second (`Second`) or every five (`Lines`, diagnostics builds).
@@ -17519,26 +17529,23 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_mut()
-            && (p.swap_chain.is_none() || !window_alive(p.hwnd))
+        if presenter.as_ref().is_some_and(|p| p.swap_chain.is_none() || !window_alive(p.hwnd))
         {
-            // Wait for the host's back-buffer work, then retire the XeFG proxy and
-            // context. A failed wait leaves the presenter intact for the next call.
-            settle_now(WHY_SYNC);
-            if let Some(xefg) = p.xefg.as_mut() {
-                xefg.shutdown(|| drop(p.swap_chain.take()))?;
-            }
-            tracing::warn!(
-                hwnd = format_args!("{:p}", p.hwnd.0),
-                frame,
-                "swap chain: its window was destroyed; making it again for the title's current window"
-            );
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
-            *presenter = None;
+            retire_presenter(&mut presenter, |p| {
+                settle_now(WHY_SYNC);
+                if let Some(xefg) = p.xefg.as_mut() {
+                    xefg.shutdown(|| drop(p.swap_chain.take()))?;
+                }
+                tracing::warn!(
+                    hwnd = format_args!("{:p}", p.hwnd.0),
+                    frame,
+                    "swap chain: its window was destroyed; making it again for the title's current window"
+                );
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+                SHOWN_IN.store(0, Ordering::Release);
+                Some(())
+            })?;
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {

@@ -351,55 +351,112 @@ fn wait_for_fence(value: u64, deadline: Instant, completed: impl Fn() -> u64) ->
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+    use crate::host::retire_presenter;
     use std::cell::Cell;
 
     #[test]
-    fn resize_and_shutdown_wait_for_confirmed_completion() {
-        // Exercise the same gate used before resizing and before releasing the
-        // proxy in shutdown. A retry must keep waiting on the first signal.
-        for shutdown in [false, true] {
-            let mut completion = Completion::default();
-            completion.work_added();
-            let calls = Cell::new(0);
-            let mut proxy = Some(());
-            let mut action = || {
-                calls.set(calls.get() + 1);
-                if shutdown {
-                    assert_eq!(proxy.take(), Some(()));
-                }
-            };
-            assert_eq!(
-                completion.after_wait(|_| false, |_| unreachable!(), &mut action),
-                None
-            );
-            assert_eq!(
-                completion.after_wait(
-                    |value| value == 1,
-                    |value| wait_for_fence(value, Instant::now(), || 0),
-                    &mut action,
-                ),
-                None
-            );
-            assert_eq!(
-                completion.after_wait(
-                    |_| unreachable!(),
-                    |value| wait_for_fence(value, Instant::now(), || u64::MAX),
-                    &mut action,
-                ),
-                None
-            );
-            assert_eq!(calls.get(), 0);
-            assert_eq!(
-                completion.after_wait(
-                    |_| unreachable!(),
-                    |value| wait_for_fence(value, Instant::now(), || 1),
-                    action,
-                ),
-                Some(())
-            );
-            assert_eq!(calls.get(), 1);
-            assert_eq!(proxy.is_none(), shutdown);
+    fn resize_waits_for_confirmed_completion() {
+        let mut completion = Completion::default();
+        completion.work_added();
+        let resize_calls = Cell::new(0);
+        let resize = || resize_calls.set(resize_calls.get() + 1);
+        assert_eq!(
+            completion.after_wait(|_| false, |_| unreachable!(), resize),
+            None
+        );
+        assert_eq!(
+            completion.after_wait(
+                |value| value == 1,
+                |value| wait_for_fence(value, Instant::now(), || 0),
+                resize,
+            ),
+            None
+        );
+        assert_eq!(
+            completion.after_wait(
+                |_| unreachable!(),
+                |value| wait_for_fence(value, Instant::now(), || u64::MAX),
+                resize,
+            ),
+            None
+        );
+        assert_eq!(resize_calls.get(), 0);
+        assert_eq!(
+            completion.after_wait(
+                |_| unreachable!(),
+                |value| wait_for_fence(value, Instant::now(), || 1),
+                resize,
+            ),
+            Some(())
+        );
+        assert_eq!(resize_calls.get(), 1);
+    }
+
+    struct CountDrop<'a>(&'a Cell<u32>);
+
+    impl Drop for CountDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
         }
+    }
+
+    struct TestPresenter<'a> {
+        completion: Completion,
+        proxy: Option<CountDrop<'a>>,
+        // Mirrors HostList::hold: the input is owned by the command list.
+        _lists: [(CountDrop<'a>, CountDrop<'a>); 1],
+    }
+
+    #[test]
+    fn deferred_shutdown_keeps_the_proxy_lists_and_inputs_alive() {
+        let proxy_drops = Cell::new(0);
+        let list_drops = Cell::new(0);
+        let input_drops = Cell::new(0);
+        let signals = Cell::new(0);
+        let sdk_destroys = Cell::new(0);
+        let mut completion = Completion::default();
+        completion.work_added();
+        let mut presenter = Some(TestPresenter {
+            completion,
+            proxy: Some(CountDrop(&proxy_drops)),
+            _lists: [(CountDrop(&list_drops), CountDrop(&input_drops))],
+        });
+        let completed = Cell::new(0);
+        let shutdown = |p: &mut TestPresenter<'_>| {
+            p.completion.after_wait(
+                |value| {
+                    assert_eq!(value, 1);
+                    signals.set(signals.get() + 1);
+                    true
+                },
+                |value| wait_for_fence(value, Instant::now(), || completed.get()),
+                || {
+                    drop(p.proxy.take());
+                    assert_eq!(proxy_drops.get(), 1);
+                    assert_eq!(list_drops.get(), 0);
+                    assert_eq!(input_drops.get(), 0);
+                    sdk_destroys.set(sdk_destroys.get() + 1);
+                },
+            )
+        };
+
+        for _ in 0..2 {
+            assert_eq!(retire_presenter(&mut presenter, shutdown), None);
+            assert!(presenter.is_some());
+            assert_eq!(proxy_drops.get(), 0);
+            assert_eq!(list_drops.get(), 0);
+            assert_eq!(input_drops.get(), 0);
+            assert_eq!(sdk_destroys.get(), 0);
+        }
+
+        completed.set(1);
+        assert_eq!(retire_presenter(&mut presenter, shutdown), Some(()));
+        assert_eq!(retire_presenter(&mut presenter, shutdown), None);
+        assert_eq!(signals.get(), 1);
+        assert_eq!(proxy_drops.get(), 1);
+        assert_eq!(list_drops.get(), 1);
+        assert_eq!(input_drops.get(), 1);
+        assert_eq!(sdk_destroys.get(), 1);
     }
 
     #[test]
@@ -606,17 +663,17 @@ impl Presentation {
         code == SUCCESS
     }
 
-    fn after_idle<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
+    fn after_queue_completion<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
         if !self.enable(false) {
             return None;
         }
         self.last_present = None;
-        // The host serializes tagging, proxy Present, and this wait. Intel's XeSS-FG
-        // 3.0.2 guide places interpolation on the queue passed at initialization.
-        // Its BasicSample::OnDestroy fences that queue after Present and then releases
-        // the proxy and destroys the context. Proxy ResizeBuffers and SDK Destroy
-        // manage the SDK's own swap-chain resources after the application-side wait.
-        // https://github.com/intel/xess/blob/v3.0.2/doc/xess_fg_developer_guide_english.md#shutdown
+        // The host serializes tagging, proxy Present, and this wait. Intel's sample
+        // fences the initialization queue before proxy ResizeBuffers and before
+        // releasing the proxy and destroying the context. On non-Intel GPUs the SDK
+        // also schedules paced presents on its own queue. This fence covers the
+        // application's resource-tagging lists and SDK work on the initialization queue.
+        // https://github.com/intel/xess/blob/v3.0.2/samples/basic_sample_frame_generation/basic_sample.cpp#L1391
         let queue = &self.queue;
         let fence = &self.fence;
         self.completion.after_wait(
@@ -641,7 +698,7 @@ impl Presentation {
     }
 
     pub(crate) fn resize<T>(&mut self, resize_proxy: impl FnOnce() -> T) -> Option<T> {
-        let result = self.after_idle(resize_proxy)?;
+        let result = self.after_queue_completion(resize_proxy)?;
         self.completion.work_added();
         Some(result)
     }
@@ -650,7 +707,7 @@ impl Presentation {
         if self.fg.is_null() {
             return Some(());
         }
-        self.after_idle(release_proxy)?;
+        self.after_queue_completion(release_proxy)?;
         // SAFETY: the queue wait is complete, the host has released its proxy, and
         // XeLL stays alive through successful XeFG destruction.
         let code = unsafe { (self.api.destroy)(self.fg) };
