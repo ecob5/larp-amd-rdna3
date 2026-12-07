@@ -57,6 +57,8 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_prereserve(on: u32);
+    fn larp_d3d12ma_size_once(on: u32);
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -117,7 +119,11 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    init_switches();
     let allocator = allocator(host)?;
+    if prereserve() {
+        spare_thread(allocator);
+    }
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
@@ -158,8 +164,52 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    if size_once() {
+        PLACED_BYTES.set(bytes);
+    }
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+/// `LARP_TEX_SIZE_ONCE` (on by default, `=0` turns it off): a placed texture's size is asked of the device once per description
+/// (the allocator's asks go through a cache) and `texture` leaves the size it placed it with for the caller
+/// ([`take_placed_bytes`]), which no longer asks again.
+pub(crate) fn size_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on("LARP_TEX_SIZE_ONCE"))
+}
+
+thread_local! {
+    /// The bytes the last `texture` of this thread placed a texture with (0: none).
+    static PLACED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Forgets the size left by a `texture` (call before one that may place nothing).
+pub(crate) fn clear_placed_bytes() {
+    PLACED_BYTES.set(0);
+}
+
+/// The size the last `texture` on this thread placed its texture with, once.
+pub(crate) fn take_placed_bytes() -> Option<u64> {
+    Some(PLACED_BYTES.replace(0)).filter(|&b| b != 0)
+}
+
+/// Sets the allocator's switches, once, before the first texture.
+fn init_switches() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: plain stores of words read by the allocator; set before the first texture.
+        unsafe {
+            larp_d3d12ma_prereserve(u32::from(prereserve()));
+            larp_d3d12ma_size_once(u32::from(size_once()));
+        }
+        if prereserve() {
+            tracing::info!("placed textures: a heap is made ahead for each pool's next block (LARP_TEX_PRERESERVE)");
+        }
+        if size_once() {
+            tracing::info!("placed textures: the device's size for a description is asked once (LARP_TEX_SIZE_ONCE)");
+        }
+    });
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -188,4 +238,170 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+unsafe extern "C" {
+    fn larp_d3d12ma_ready(heaps: *mut c_void, which: i32) -> u32;
+    fn larp_d3d12ma_unready(heaps: *mut c_void, which: i32, idle_ms: u64) -> u32;
+    fn larp_d3d12ma_wait(ms: u32);
+}
+
+/// How long a heap made ahead may wait for a block to take it before it is let go.
+const AHEAD_IDLE_MS: u64 = 30_000;
+/// The longest the thread that makes heaps ahead waits for a pool to make a block: it looks again at the
+/// card's budget (and at the age of the heaps made ahead) that often.
+const AHEAD_LOOK_MS: u32 = 500;
+
+/// A switch that is on unless set to `0`/`off`/empty.
+fn flag_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| {
+        let v = v.trim();
+        !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// `LARP_TEX_PRERESERVE` (on by default, `=0` or `off` turns it off): a thread keeps one heap of each pool made
+/// ahead, so that the texture that finds no room in the others (the title's render thread, or the submit thread
+/// through the drain's `texture`) does not wait for the system to make a 64 MiB heap (`CreateHeap`: tens to
+/// hundreds of ms on the submitting thread). The heap is made by that thread with no lock of the pool held and
+/// handed to the next new block of the pool, whenever the card's budget allows one more
+/// (`crate::cardmem::may_grow`). One heap in flight at a time.
+pub(crate) fn prereserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on("LARP_TEX_PRERESERVE"))
+}
+
+/// Made once, from the first texture's allocator. Wakes when a pool makes a block (which takes the heap made
+/// ahead, so the next is wanted), or at most every [`AHEAD_LOOK_MS`]. Each wake it:
+///
+/// - lets go of the heaps made ahead if the card is over its target (`cardmem::may_grow(0)` is false), and of
+///   those that have waited [`AHEAD_IDLE_MS`] for a block to take them (the pool then makes none until it makes
+///   a block again);
+/// - makes a heap for a pool only if `cardmem::may_grow(BLOCK)` says one more fits, asked again before each
+///   pool: heaps made ahead are counted by [`bytes`] from the moment they are made, so each one is in the
+///   figures the next pool is asked with.
+fn spare_thread(allocator: &'static Allocator) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("texture heaps ahead".into()).spawn(move || {
+            let mut made = 0u64;
+            loop {
+                // SAFETY: a plain wait on the event made when PRERESERVE was set.
+                unsafe { larp_d3d12ma_wait(AHEAD_LOOK_MS) };
+                let over = !crate::cardmem::may_grow(0);
+                for which in 0..3 {
+                    // SAFETY: the allocator lives for the run; its pools lock for themselves.
+                    unsafe { larp_d3d12ma_unready(allocator.0, which, if over { 0 } else { AHEAD_IDLE_MS }) };
+                    if over || !crate::cardmem::may_grow(BLOCK) {
+                        continue;
+                    }
+                    // SAFETY: as above.
+                    if unsafe { larp_d3d12ma_ready(allocator.0, which) } != 0 {
+                        made += 1;
+                        if made <= 3 || made % 50 == 0 {
+                            tracing::info!(made, which, "placed textures: a heap made ahead");
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering};
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::*;
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_set_ready_hook(hook: Option<unsafe extern "C" fn()>);
+        fn larp_d3d12ma_ready_bytes_now() -> i64;
+    }
+
+    static HEAPS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static WHICH: AtomicI32 = AtomicI32::new(0);
+    static HOOKED: AtomicU32 = AtomicU32::new(0);
+
+    /// Runs where the spare thread's `MakeReady` has made its heap and not yet published it: the drop for the
+    /// card's budget lands there, as it can from the thread that watches the budget.
+    unsafe extern "C" fn drop_in_between() {
+        HOOKED.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the allocator outlives the test; the pool locks for itself.
+        unsafe { larp_d3d12ma_unready(HEAPS.load(Ordering::SeqCst), WHICH.load(Ordering::SeqCst), 0) };
+    }
+
+    /// A heap made ahead while a drop for the budget runs is not published after it (and its bytes are given
+    /// back): before the fix `MakeReady` published it anyway, keeping 64 MiB the budget had just let go.
+    #[test]
+    #[ignore = "requires D3D12 (WARP is enough)"]
+    fn drop_during_make_ready_cancels_it() {
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+        let adapter: IDXGIAdapter = unsafe { factory.EnumWarpAdapter() }.unwrap();
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let mut heaps = std::ptr::null_mut();
+        unsafe {
+            larp_d3d12ma_prereserve(1);
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).unwrap();
+        }
+        HEAPS.store(heaps, Ordering::SeqCst);
+        HOOKED.store(0, Ordering::SeqCst);
+        /// Puts the switches back however the test ends (a failed assert unwinds through it).
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    larp_d3d12ma_set_ready_hook(None);
+                    larp_d3d12ma_prereserve(0);
+                }
+            }
+        }
+        let _restore = Restore;
+
+        // The hook is in before any allocation: nothing here starts the thread that makes heaps ahead
+        // (only `texture` does), so `MakeReady` runs only from the calls below, on this thread.
+        unsafe { larp_d3d12ma_set_ready_hook(Some(drop_in_between)) };
+        // A first texture makes its pool's first block: that pool now wants a heap made ahead.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut texture = std::ptr::null_mut();
+        let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+        unsafe {
+            larp_d3d12ma_texture(heaps, device.as_raw(), &desc, 0, 1, &mut texture, &mut bytes, &mut how, &mut saved)
+                .unwrap();
+            drop(ID3D12Resource::from_raw(texture));
+        }
+
+        for which in 0..3 {
+            WHICH.store(which, Ordering::SeqCst);
+            let made = unsafe { larp_d3d12ma_ready(heaps, which) };
+            assert_eq!(made, 0, "pool {which}: a heap was published after a drop for the budget");
+            assert_eq!(unsafe { larp_d3d12ma_unready(heaps, which, 0) }, 0, "pool {which}: a heap is held");
+        }
+        unsafe { larp_d3d12ma_set_ready_hook(None) };
+        assert!(HOOKED.load(Ordering::SeqCst) >= 1, "no pool made a heap ahead: the race was not reached");
+        assert_eq!(unsafe { larp_d3d12ma_ready_bytes_now() }, 0);
+
+        // With no drop in between, the heap is made and published as before.
+        let made: u32 = (0..3).map(|which| unsafe { larp_d3d12ma_ready(heaps, which) }).sum();
+        assert!(made >= 1);
+        for which in 0..3 {
+            unsafe { larp_d3d12ma_unready(heaps, which, 0) };
+        }
+        assert_eq!(unsafe { larp_d3d12ma_ready_bytes_now() }, 0);
+    }
 }

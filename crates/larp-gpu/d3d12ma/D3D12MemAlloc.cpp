@@ -21,6 +21,14 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include <atomic>
+// LARP_TEX_PRERESERVE (set from shim.cpp): `larp_d3d12ma_ready_on` is non-zero when a new block takes the heap
+// made ahead; `larp_d3d12ma_ready_bytes` is the bytes of the heaps made ahead and not yet taken by a block, which
+// the allocator's budget does not count (`larp_d3d12ma_bytes` adds them); `larp_d3d12ma_wake` is the event a pool
+// sets when it makes a block, which wakes the thread that makes heaps ahead.
+extern "C" { unsigned long larp_d3d12ma_ready_on = 0; volatile LONG64 larp_d3d12ma_ready_bytes = 0; void* larp_d3d12ma_wake = NULL; }
+// Tests only (null otherwise): called by MakeReady between making its heap and publishing it, to force an interleaving.
+std::atomic<void (*)(void)> larp_d3d12ma_ready_hook{nullptr};
 
 #include <combaseapi.h>
 #include <mutex>
@@ -5470,6 +5478,8 @@ public:
     UINT64 GetSize() const { return m_Size; }
     UINT GetId() const { return m_Id; }
     ID3D12Heap* GetHeap() const { return m_Heap; }
+    // A heap made ahead, off every lock: Init takes it instead of making one.
+    void SetPreset(ID3D12Heap* heap) { m_Preset = heap; }
 
 protected:
     AllocatorPimpl* const m_Allocator;
@@ -5482,6 +5492,7 @@ protected:
 
 private:
     ID3D12Heap* m_Heap = NULL;
+    ID3D12Heap* m_Preset = NULL;
 
     D3D12MA_CLASS_NO_COPY(MemoryBlock)
 };
@@ -5840,7 +5851,23 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    // LARP_TEX_PRERESERVE: makes the heap for the next new block with no lock of the pool held (1: made, 0: one is
+    // there already, no block has been made since the heap was last let go, or it could not be made), and the block
+    // that is made takes it (CreateBlock).
+    UINT32 MakeReady();
+    // Lets go of the heap made ahead if it has been there for `idleMs` or more (0: whatever its age). 1: let go.
+    // A heap let go for being idle is not made again until the pool makes a block.
+    UINT32 DropReady(UINT64 idleMs);
+
 private:
+    ID3D12Heap* TakeReady(UINT64 size);
+    SRWLOCK m_ReadyLock = SRWLOCK_INIT;
+    ID3D12Heap* m_Ready = NULL;
+    UINT64 m_ReadyHeapSize = 0;
+    ULONGLONG m_ReadySince = 0;
+    bool m_ReadyWanted = false;
+    // Bumped by DropReady under m_ReadyLock: a heap MakeReady made from an older epoch is not published.
+    UINT64 m_ReadyEpoch = 0;
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
     const D3D12_HEAP_FLAGS m_HeapFlags;
@@ -8424,6 +8451,17 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
 {
     D3D12MA_ASSERT(m_Heap == NULL && m_Size > 0);
 
+    if (m_Preset)
+    {
+        m_Heap = m_Preset;
+        m_Preset = NULL;
+        m_Allocator->m_Budget.AddBlock(
+            m_Allocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), m_Size);
+        // Counted by the budget from here: no longer one of the heaps made ahead.
+        InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)m_Size);
+        return S_OK;
+    }
+
     D3D12_HEAP_DESC heapDesc = {};
     heapDesc.SizeInBytes = m_Size;
     heapDesc.Properties = m_HeapProps;
@@ -8628,6 +8666,12 @@ BlockVector::BlockVector(
 
 BlockVector::~BlockVector()
 {
+    if (m_Ready)
+    {
+        m_Ready->Release();
+        m_Ready = NULL;
+        InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)m_ReadyHeapSize);
+    }
     for (size_t i = m_Blocks.size(); i--; )
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), m_Blocks[i]);
@@ -9083,6 +9127,87 @@ HRESULT BlockVector::CommitAllocationRequest(
     return S_OK;
 }
 
+ID3D12Heap* BlockVector::TakeReady(UINT64 size)
+{
+    if (!larp_d3d12ma_ready_on || size != m_PreferredBlockSize) return NULL;
+    AcquireSRWLockExclusive(&m_ReadyLock);
+    ID3D12Heap* heap = m_Ready;
+    m_Ready = NULL;
+    // A block is being made: the next one may want a heap too.
+    m_ReadyWanted = true;
+    ReleaseSRWLockExclusive(&m_ReadyLock);
+    // The thread that makes heaps ahead makes the next one.
+    if (larp_d3d12ma_wake) SetEvent((HANDLE)larp_d3d12ma_wake);
+    return heap;
+}
+
+UINT32 BlockVector::MakeReady()
+{
+    AcquireSRWLockShared(&m_ReadyLock);
+    const bool skip = m_Ready != NULL || !m_ReadyWanted;
+    const UINT64 epoch = m_ReadyEpoch;
+    ReleaseSRWLockShared(&m_ReadyLock);
+    if (skip) return 0;
+    D3D12_HEAP_DESC heapDesc = {};
+    heapDesc.SizeInBytes = m_PreferredBlockSize;
+    heapDesc.Properties = m_HeapProps;
+    heapDesc.Alignment = HeapFlagsToAlignment(m_HeapFlags, m_DenyMsaaTextures);
+    heapDesc.Flags = m_HeapFlags;
+    ID3D12Heap* heap = NULL;
+    HRESULT hr;
+#ifdef __ID3D12Device4_INTERFACE_DEFINED__
+    if (m_hAllocator->GetDevice4())
+        hr = m_hAllocator->GetDevice4()->CreateHeap1(&heapDesc, m_ProtectedSession, D3D12MA_IID_PPV_ARGS(&heap));
+    else
+#endif
+        hr = m_ProtectedSession == NULL ? m_hAllocator->GetDevice()->CreateHeap(&heapDesc, D3D12MA_IID_PPV_ARGS(&heap)) : E_NOINTERFACE;
+    if (FAILED(hr)) return 0;
+    m_hAllocator->SetResidencyPriority(heap, m_ResidencyPriority);
+    // Counted at once: the budget sees it from the moment it exists.
+    InterlockedAdd64(&larp_d3d12ma_ready_bytes, (LONG64)m_PreferredBlockSize);
+    if (void (*hook)(void) = larp_d3d12ma_ready_hook.load(std::memory_order_acquire)) hook();
+    AcquireSRWLockExclusive(&m_ReadyLock);
+    // Re-checked under the lock: a DropReady for the budget, or an idle one, between the check above
+    // and here cancels this heap, so it is not published after being let go.
+    const bool cancelled = !m_ReadyWanted || m_ReadyEpoch != epoch || m_Ready != NULL;
+    if (!cancelled)
+    {
+        m_Ready = heap;
+        m_ReadyHeapSize = m_PreferredBlockSize;
+        m_ReadySince = GetTickCount64();
+    }
+    ReleaseSRWLockExclusive(&m_ReadyLock);
+    if (cancelled)
+    {
+        heap->Release();
+        InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)m_PreferredBlockSize);
+        return 0;
+    }
+    return 1;
+}
+
+UINT32 BlockVector::DropReady(UINT64 idleMs)
+{
+    AcquireSRWLockExclusive(&m_ReadyLock);
+    // A drop for the budget (idleMs == 0) cancels a MakeReady in flight too, so its heap is not published after.
+    if (idleMs == 0) ++m_ReadyEpoch;
+    ID3D12Heap* heap = NULL;
+    UINT64 heapSize = 0;
+    if (m_Ready && (idleMs == 0 || GetTickCount64() - m_ReadySince >= idleMs))
+    {
+        heap = m_Ready;
+        heapSize = m_ReadyHeapSize;
+        m_Ready = NULL;
+        // Let go for being idle: not made again until a block is made.
+        if (idleMs != 0) m_ReadyWanted = false;
+    }
+    ReleaseSRWLockExclusive(&m_ReadyLock);
+    if (!heap) return 0;
+    heap->Release();
+    InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)heapSize);
+    return 1;
+}
+
 HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
     size_t* pNewBlockIndex)
@@ -9094,6 +9219,7 @@ HRESULT BlockVector::CreateBlock(
         m_HeapFlags,
         blockSize,
         m_NextBlockId++);
+    if (ID3D12Heap* ready = TakeReady(blockSize)) pBlock->SetPreset(ready);
     HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
     if (FAILED(hr))
     {
@@ -10148,6 +10274,16 @@ DefragmentationContext::~DefragmentationContext()
 POOL_DESC Pool::GetDesc() const
 {
     return m_Pimpl->GetDesc();
+}
+
+UINT32 Pool::LarpMakeReady()
+{
+    return m_Pimpl->GetBlockVector()->MakeReady();
+}
+
+UINT32 Pool::LarpDropReady(UINT64 idleMs)
+{
+    return m_Pimpl->GetBlockVector()->DropReady(idleMs);
 }
 
 void Pool::GetStatistics(Statistics* pStats)

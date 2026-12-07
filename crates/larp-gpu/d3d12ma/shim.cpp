@@ -21,10 +21,35 @@
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
+#include <atomic>
 #include "D3D12MemAlloc.h"
+#include <map>
+#include <tuple>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+
+extern "C" { extern unsigned long larp_d3d12ma_ready_on; extern volatile LONG64 larp_d3d12ma_ready_bytes; extern void* larp_d3d12ma_wake; }
+extern std::atomic<void (*)(void)> larp_d3d12ma_ready_hook;
+
+// Tests only: see `larp_d3d12ma_ready_hook`.
+extern "C" void larp_d3d12ma_set_ready_hook(void (*hook)(void)) { larp_d3d12ma_ready_hook.store(hook, std::memory_order_release); }
+
+// Tests only: the bytes of the heaps made ahead and not yet taken.
+extern "C" LONG64 larp_d3d12ma_ready_bytes_now() { return larp_d3d12ma_ready_bytes; }
+
+// LARP_TEX_PRERESERVE: new blocks take the heap made ahead (`larp_d3d12ma_ready`), and a pool that makes a block
+// wakes the thread that makes the next heap (`larp_d3d12ma_wait`).
+extern "C" void larp_d3d12ma_prereserve(unsigned long on) {
+    if (on && !larp_d3d12ma_wake) larp_d3d12ma_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    larp_d3d12ma_ready_on = on && larp_d3d12ma_wake ? 1 : 0;
+}
+
+// Waits up to `ms` for a pool to make a block (an auto-reset event).
+extern "C" void larp_d3d12ma_wait(unsigned long ms) {
+    if (larp_d3d12ma_wake) WaitForSingleObject((HANDLE)larp_d3d12ma_wake, ms);
+    else Sleep(ms);
+}
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
@@ -80,6 +105,35 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
 #endif
 }
 
+// LARP_TEX_SIZE_ONCE: the device's size answer for a description does not change, so it is asked once per
+// description (the placed textures repeat a few hundred shapes).
+static unsigned long g_size_once = 0;
+static SRWLOCK g_size_lock = SRWLOCK_INIT;
+typedef std::tuple<UINT, UINT64, UINT64, UINT, UINT16, UINT16, UINT, UINT, UINT, UINT, UINT> AskKey;
+static std::map<AskKey, D3D12_RESOURCE_ALLOCATION_INFO>& ask_cache() {
+    static std::map<AskKey, D3D12_RESOURCE_ALLOCATION_INFO> m;
+    return m;
+}
+static D3D12_RESOURCE_ALLOCATION_INFO size_ask(ID3D12Device* device, const D3D12_RESOURCE_DESC* d) {
+    if (!g_size_once) return allocation_info(device, d);
+    const AskKey key((UINT)d->Dimension, d->Alignment, d->Width, d->Height, d->DepthOrArraySize, d->MipLevels,
+                     (UINT)d->Format, d->SampleDesc.Count, d->SampleDesc.Quality, (UINT)d->Layout, (UINT)d->Flags);
+    AcquireSRWLockShared(&g_size_lock);
+    auto it = ask_cache().find(key);
+    const bool hit = it != ask_cache().end();
+    const D3D12_RESOURCE_ALLOCATION_INFO found = hit ? it->second : D3D12_RESOURCE_ALLOCATION_INFO{};
+    ReleaseSRWLockShared(&g_size_lock);
+    if (hit) return found;
+    const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(device, d);
+    if (info.SizeInBytes != UINT64_MAX) {
+        AcquireSRWLockExclusive(&g_size_lock);
+        if (ask_cache().size() < 8192) ask_cache().emplace(key, info);
+        ReleaseSRWLockExclusive(&g_size_lock);
+    }
+    return info;
+}
+extern "C" void larp_d3d12ma_size_once(unsigned long on) { g_size_once = on; }
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
@@ -92,7 +146,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = size_ask(device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -156,7 +210,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = size_ask(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
@@ -173,16 +227,19 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
-// allocator's own counts; no pass over its heaps).
+// allocator's own counts; no pass over its heaps). The heaps made ahead (LARP_TEX_PRERESERVE) are counted in
+// the first figure from the moment they are made, though the allocator counts a heap only once a block has
+// taken it.
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);
-    *all = own.Stats.BlockBytes;
+    const LONG64 ahead = larp_d3d12ma_ready_bytes;
+    *all = own.Stats.BlockBytes + (ahead > 0 ? (UINT64)ahead : 0);
     *taken = own.Stats.AllocationBytes;
 }
 
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
+// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture and in the heaps made ahead.
 extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
     *count = 0;
     *bytes = 0;
@@ -192,4 +249,18 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// A heap of pool `which` made ahead, off the thread that places textures; the pool's next new block takes it
+// (see `BlockVector::MakeReady`). 0: nothing made (the pool has made no block yet, or none since its heap was
+// let go for being idle, one is there already, or the heap could not be made), 1: a heap was made. Takes no
+// lock of the pool.
+extern "C" UINT32 larp_d3d12ma_ready(Heaps* heaps, int which) {
+    return heaps->pools[which]->LarpMakeReady();
+}
+
+// Lets go of the heap made ahead of pool `which` if it has been there `idle_ms` or more (0: whatever its age:
+// for a card over its target). 1: let go.
+extern "C" UINT32 larp_d3d12ma_unready(Heaps* heaps, int which, UINT64 idle_ms) {
+    return heaps->pools[which]->LarpDropReady(idle_ms);
 }
