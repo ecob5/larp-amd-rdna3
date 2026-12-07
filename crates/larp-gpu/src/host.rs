@@ -14892,7 +14892,8 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 }
 
 struct Presenter {
-    swap_chain: IDXGISwapChain3,
+    // Empty while retrying XeFG destruction after releasing the proxy reference.
+    swap_chain: Option<IDXGISwapChain3>,
     xefg: Option<crate::xefg::Presentation>,
     width: u32,
     height: u32,
@@ -17518,16 +17519,20 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
+        if let Some(p) = presenter.as_mut()
+            && (p.swap_chain.is_none() || !window_alive(p.hwnd))
         {
+            // Wait for the host's back-buffer work, then retire the XeFG proxy and
+            // context. A failed wait leaves the presenter intact for the next call.
+            settle_now(WHY_SYNC);
+            if let Some(xefg) = p.xefg.as_mut() {
+                xefg.shutdown(|| drop(p.swap_chain.take()))?;
+            }
             tracing::warn!(
                 hwnd = format_args!("{:p}", p.hwnd.0),
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
@@ -17545,18 +17550,18 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        let swap_chain = p.swap_chain.as_ref()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            if let Some(xefg) = p.xefg.as_mut() {
-                xefg.before_resize();
-            }
             crate::slfg::resizing();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+            // SAFETY: host work is settled. The XeFG path runs this closure only
+            // once the queue work involving the proxy has completed as well.
+            let resize = || unsafe { swap_chain.ResizeBuffers(buffers(), width, height, format, swap_chain_flags()) };
+            let resized = match p.xefg.as_mut() {
+                Some(xefg) => xefg.resize(resize)?,
+                None => resize(),
             };
             match resized {
                 Ok(()) => {
@@ -17565,7 +17570,7 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::hdr::apply_swap_chain(swap_chain, format);
                     tracing::info!(
                         width,
                         height,
@@ -17589,15 +17594,15 @@ impl Host {
         // its own and generates at our present; larp's own stays out.
         let streamline = !crate::dlssfg::xefg_requested() && crate::slfg::live();
         if p.xefg.is_none() && !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(self, swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let index = swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
             // Sent ahead ([`late`]) unless the frame is to be
@@ -17716,9 +17721,9 @@ impl Host {
                 if let Some(xefg) = p.xefg.as_mut() {
                     xefg.present_starting();
                     let flags = present_flags();
-                    let mut result = p.swap_chain.Present(0, flags);
+                    let mut result = swap_chain.Present(0, flags);
                     if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
-                        result = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                        result = swap_chain.Present(0, DXGI_PRESENT(0));
                     }
                     let generated = xefg.presented(result == windows::Win32::Foundation::S_OK);
                     crate::overlay::perf::presented_many(u64::from(generated));
@@ -17727,7 +17732,7 @@ impl Host {
                     if streamline {
                         crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                     }
-                    presented(p.swap_chain.Present(0, present_flags()));
+                    presented(swap_chain.Present(0, present_flags()));
                     if streamline {
                         crate::slfg::after_present();
                     }
@@ -17830,6 +17835,9 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // Finish fallible list setup before creating a proxy that would need retirement.
+            let copy = self.new_list()?;
+            copy.close();
             let queue = &self.queues[crate::queues::GRAPHICS];
             let requested_xefg = crate::dlssfg::xefg_requested();
             let xefg = if requested_xefg {
@@ -17900,8 +17908,6 @@ impl Host {
                 }
                 _ => {}
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,
@@ -17911,7 +17917,7 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
-                swap_chain,
+                swap_chain: Some(swap_chain),
                 xefg,
                 width,
                 height,

@@ -6,11 +6,12 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+    D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue, ID3D12Device,
+    ID3D12Fence, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
@@ -292,10 +293,138 @@ pub(crate) struct Frame<'a> {
     pub reset: bool,
 }
 
+#[derive(Default)]
+struct Completion {
+    value: u64,
+    state: FenceState,
+}
+
+#[derive(Default)]
+enum FenceState {
+    #[default]
+    Complete,
+    Unsignalled,
+    Pending,
+}
+
+impl Completion {
+    fn work_added(&mut self) {
+        self.state = FenceState::Unsignalled;
+    }
+
+    fn after_wait<T>(
+        &mut self,
+        signal: impl FnOnce(u64) -> bool,
+        wait: impl FnOnce(u64) -> bool,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if matches!(self.state, FenceState::Unsignalled) {
+            let value = self.value + 1;
+            if !signal(value) {
+                return None;
+            }
+            self.value = value;
+            self.state = FenceState::Pending;
+        }
+        if matches!(self.state, FenceState::Pending) {
+            if !wait(self.value) {
+                return None;
+            }
+            self.state = FenceState::Complete;
+        }
+        Some(action())
+    }
+}
+
+fn wait_for_fence(value: u64, deadline: Instant, completed: impl Fn() -> u64) -> bool {
+    loop {
+        match completed() {
+            // D3D12 uses UINT64_MAX to report a removed device.
+            u64::MAX => return false,
+            done if done >= value => return true,
+            _ if Instant::now() >= deadline => return false,
+            _ => std::thread::sleep(Duration::from_micros(200)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn resize_and_shutdown_wait_for_confirmed_completion() {
+        // Exercise the same gate used before resizing and before releasing the
+        // proxy in shutdown. A retry must keep waiting on the first signal.
+        for shutdown in [false, true] {
+            let mut completion = Completion::default();
+            completion.work_added();
+            let calls = Cell::new(0);
+            let mut proxy = Some(());
+            let mut action = || {
+                calls.set(calls.get() + 1);
+                if shutdown {
+                    assert_eq!(proxy.take(), Some(()));
+                }
+            };
+            assert_eq!(
+                completion.after_wait(|_| false, |_| unreachable!(), &mut action),
+                None
+            );
+            assert_eq!(
+                completion.after_wait(
+                    |value| value == 1,
+                    |value| wait_for_fence(value, Instant::now(), || 0),
+                    &mut action,
+                ),
+                None
+            );
+            assert_eq!(
+                completion.after_wait(
+                    |_| unreachable!(),
+                    |value| wait_for_fence(value, Instant::now(), || u64::MAX),
+                    &mut action,
+                ),
+                None
+            );
+            assert_eq!(calls.get(), 0);
+            assert_eq!(
+                completion.after_wait(
+                    |_| unreachable!(),
+                    |value| wait_for_fence(value, Instant::now(), || 1),
+                    action,
+                ),
+                Some(())
+            );
+            assert_eq!(calls.get(), 1);
+            assert_eq!(proxy.is_none(), shutdown);
+        }
+    }
+
+    #[test]
+    fn new_work_requires_a_new_signal_even_if_the_old_wait_is_pending() {
+        let mut completion = Completion::default();
+        completion.work_added();
+        assert_eq!(
+            completion.after_wait(|value| value == 1, |_| false, || unreachable!()),
+            None::<()>
+        );
+        completion.work_added();
+        assert_eq!(
+            completion.after_wait(|value| value == 2, |value| value == 2, || ()),
+            Some(())
+        );
+    }
+}
+
 pub(crate) struct Presentation {
     api: &'static Api,
     fg: Handle,
     xell: Handle,
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    completion: Completion,
     enabled: bool,
     id: u32,
     last_frame: Option<u64>,
@@ -310,12 +439,11 @@ unsafe impl Send for Presentation {}
 
 impl Drop for Presentation {
     fn drop(&mut self) {
-        READY.store(false, Ordering::Release);
-        GENERATED.store(0, Ordering::Relaxed);
-        // SAFETY: these handles are owned here; the swap-chain reference is released first.
-        unsafe {
-            (self.api.destroy)(self.fg);
-            (self.api.xell_destroy)(self.xell);
+        // The host retires a live presenter explicitly. This also covers a context
+        // dropped during setup, before a proxy reference is handed to the host.
+        if self.shutdown(|| ()).is_none() {
+            tracing::warn!("XeFG: keeping the unretired context and its queue until process exit");
+            std::mem::forget((self.queue.clone(), self.fence.clone()));
         }
     }
 }
@@ -348,6 +476,10 @@ impl Presentation {
     ) -> Option<(IDXGISwapChain3, Self)> {
         let api = sdk()
             .map_err(|error| tracing::warn!(%error, "XeFG: runtime unavailable; using native presentation"))
+            .ok()?;
+        // SAFETY: this fence is initialized on the same device as the XeFG queue.
+        let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|error| tracing::warn!(%error, "XeFG: could not create a completion fence"))
             .ok()?;
         let mut xell = null_mut();
         // SAFETY: live device; the SDK returns an owned XeLL context.
@@ -382,10 +514,13 @@ impl Presentation {
             unsafe { (api.xell_destroy)(xell) };
             return None;
         }
-        let made = Self {
+        let mut made = Self {
             api,
             fg,
             xell,
+            queue: queue.clone(),
+            fence,
+            completion: Completion::default(),
             enabled: false,
             id: 1,
             last_frame: None,
@@ -413,6 +548,7 @@ impl Presentation {
             (api.set_logging)(fg, LOG_WARNING, log, null_mut());
             let code = (api.set_latency)(fg, xell);
             let code = if code >= SUCCESS {
+                made.completion.work_added();
                 (api.init_from_desc)(
                     fg,
                     hwnd,
@@ -432,6 +568,10 @@ impl Presentation {
             }
         };
         if code < SUCCESS || chain.is_null() {
+            if !chain.is_null() {
+                // SAFETY: a non-null interface returned by the SDK is ours to release.
+                drop(unsafe { IDXGISwapChain4::from_raw(chain) });
+            }
             tracing::warn!(
                 code,
                 "XeFG: proxy swap chain initialization failed; using native presentation"
@@ -466,9 +606,64 @@ impl Presentation {
         code == SUCCESS
     }
 
-    pub(crate) fn before_resize(&mut self) {
-        self.enable(false);
+    fn after_idle<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
+        if !self.enable(false) {
+            return None;
+        }
         self.last_present = None;
+        // The host serializes tagging, proxy Present, and this wait. Intel's XeSS-FG
+        // 3.0.2 guide places interpolation on the queue passed at initialization.
+        // Its BasicSample::OnDestroy fences that queue after Present and then releases
+        // the proxy and destroys the context. Proxy ResizeBuffers and SDK Destroy
+        // manage the SDK's own swap-chain resources after the application-side wait.
+        // https://github.com/intel/xess/blob/v3.0.2/doc/xess_fg_developer_guide_english.md#shutdown
+        let queue = &self.queue;
+        let fence = &self.fence;
+        self.completion.after_wait(
+            |value| {
+                // SAFETY: this is the initialization queue and its private fence.
+                unsafe { queue.Signal(fence, value) }
+                    .map_err(|error| {
+                        tracing::debug!(%error, "XeFG: could not signal the completion fence");
+                    })
+                    .is_ok()
+            },
+            |value| {
+                // SAFETY: the fence is live and owned by this presenter.
+                wait_for_fence(
+                    value,
+                    Instant::now() + Duration::from_millis(16),
+                    || unsafe { fence.GetCompletedValue() },
+                )
+            },
+            action,
+        )
+    }
+
+    pub(crate) fn resize<T>(&mut self, resize_proxy: impl FnOnce() -> T) -> Option<T> {
+        let result = self.after_idle(resize_proxy)?;
+        self.completion.work_added();
+        Some(result)
+    }
+
+    pub(crate) fn shutdown(&mut self, release_proxy: impl FnOnce()) -> Option<()> {
+        if self.fg.is_null() {
+            return Some(());
+        }
+        self.after_idle(release_proxy)?;
+        // SAFETY: the queue wait is complete, the host has released its proxy, and
+        // XeLL stays alive through successful XeFG destruction.
+        let code = unsafe { (self.api.destroy)(self.fg) };
+        if code != SUCCESS {
+            tracing::debug!(code, "XeFG: the SDK did not destroy the context");
+            return None;
+        }
+        self.fg = null_mut();
+        READY.store(false, Ordering::Release);
+        GENERATED.store(0, Ordering::Relaxed);
+        // SAFETY: the XeFG context no longer uses this owned XeLL handle.
+        unsafe { (self.api.xell_destroy)(self.xell) };
+        Some(())
     }
 
     pub(crate) fn before_present(
@@ -477,6 +672,7 @@ impl Presentation {
         frame: u64,
         input: Option<Frame<'_>>,
     ) {
+        self.completion.work_added();
         let now = Instant::now();
         let interval = self
             .last_present
