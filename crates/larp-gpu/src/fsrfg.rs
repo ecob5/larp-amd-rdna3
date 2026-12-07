@@ -128,6 +128,15 @@ struct Configure {
     frame: u64,
 }
 
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct RegisterDistortion {
+    header: Header,
+    resource: Resource,
+}
+
+const REGISTER_DISTORTION: u64 = 0x0002_0008;
+
 /// `ffxDispatchDescFrameGenerationPrepareV2`.
 #[repr(C)]
 struct Prepare {
@@ -186,6 +195,8 @@ const _: () = {
     assert!(std::mem::size_of::<Resource>() == 48);
     assert!(std::mem::size_of::<CreateDesc>() == 40);
     assert!(std::mem::size_of::<Configure>() == 144);
+    assert!(std::mem::size_of::<RegisterDistortion>() == 64);
+    assert!(std::mem::offset_of!(RegisterDistortion, resource) == 16);
     assert!(std::mem::size_of::<Prepare>() == 232);
     assert!(std::mem::size_of::<Generate>() == 312);
 };
@@ -225,6 +236,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// Its passes that are ours ([`crate::fgcar`]).
+    pub(crate) patched: crate::fgcar::swap::Passes,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -279,6 +292,8 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
+    pub distortion: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -321,7 +336,7 @@ impl Context {
         let host = crate::host::host().filter(|_| matches!(library, ffx::Library::Amd) && wanted.any());
         let create_with_fixes = |pin| {
             match host {
-                Some(host) => crate::fgcar::swap::creating(&host.device, wanted, || create(pin)),
+                Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, wanted, || create(pin)),
                 None => (create(pin), Default::default()),
             }
         };
@@ -347,13 +362,14 @@ impl Context {
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
         if host.is_some() {
-            if swapped.interpolation {
-                tracing::info!(provider, ?wanted, "FSR frame generation fixes: AMD's passes swapped for ours");
+            let shadow = crate::fgcar::shadow_on();
+            if swapped.interpolation && (swapped.disocclusion || !wanted.car) {
+                tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: AMD's passes swapped for ours");
             } else {
                 tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
             }
         }
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: swapped })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -363,7 +379,11 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
-        let configure = Configure {
+        let mut distortion = f.distortion.map(|field| RegisterDistortion {
+            header: Header::new(REGISTER_DISTORTION),
+            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
+        });
+        let mut configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
@@ -378,8 +398,11 @@ impl Context {
             rect,
             frame,
         };
-        // SAFETY: a context the runtime made and a description that lives
-        // until the call returns.
+        if let Some(d) = &mut distortion {
+            configure.header.next = &mut d.header;
+        }
+        // SAFETY: a context the runtime made and a chain of descriptions that
+        // live until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
