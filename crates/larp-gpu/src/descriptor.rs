@@ -819,55 +819,6 @@ fn ownerless_cap() -> usize {
     })
 }
 
-/// How full the views' table is, for [`fill_line`]: placed views' shapes
-/// numbered, table entries of views without a resource kept, and placed
-/// views since the last line that found the shapes full (each took
-/// [`VIEWS`]' lock to become such an entry). Written under that lock, on
-/// the paths that number a new shape or make a new entry only.
-static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-/// Whether the shapes have been full, and the entries without a resource at
-/// their cap, yet: each is told once.
-static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-
-/// Tells once that `FILL_TOLD[which]` has happened.
-fn tell_once(which: usize, text: impl FnOnce() -> String) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
-        tracing::warn!("{}", text());
-    }
-}
-
-/// Whether a line kept to one every `every` ms is due at `now`: the first
-/// caller at or past `next` moves it on.
-fn due(next: &std::sync::atomic::AtomicU64, now: u64, every: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let at = next.load(Relaxed);
-    now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
-}
-
-/// The text of [`fill_line`].
-fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
-    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
-    format!(
-        "views' table: placed views' shapes {shapes} of {SHAPES} ({:.1}%); entries without a resource {ownerless} \
-         ({cap}); placed views that found the shapes full since the last line: {full}",
-        shapes as f64 * 100.0 / SHAPES as f64,
-    )
-}
-
-/// One line every five minutes (all builds) on how full the views' table
-/// is: a long session slows as the shapes of placed views fill and new
-/// placed views then become entries under [`VIEWS`]' lock.
-pub(crate) fn fill_line() {
-    use std::sync::atomic::Ordering::Relaxed;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !due(&NEXT, crate::host::now_ms(), 300_000) {
-        return;
-    }
-    let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
-    tracing::info!("{text}");
-}
-
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -878,15 +829,12 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
-            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
-        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -906,11 +854,9 @@ impl Views {
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
-                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
                 self.free_ownerless(i, generation);
             }
-            FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         words
     }
@@ -1566,6 +1512,41 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// Decodes a [`Record`] directly from 32 already-loaded slot bytes (`[u64; 4]`),
+/// avoiding redundant reads of the descriptor slot in hot loops.
+#[inline]
+pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
+    let tag = raw[0] as u32;
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if tag != VIEW_TAG || generation >> KIND_SHIFT == CONSTANT {
+        return None;
+    }
+    Some(Record {
+        i,
+        generation,
+        carried: [
+            (raw[1] >> 32) as u32,
+            raw[2] as u32,
+            (raw[2] >> 32) as u32,
+            raw[3] as u32,
+            (raw[3] >> 32) as u32,
+        ],
+    })
+}
+
+/// Decodes a [`View`] directly from 32 already-loaded slot bytes (`[u64; 4]`).
+#[inline]
+pub(crate) fn view_from_raw(raw: [u64; 4]) -> Option<View> {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    view_at(i, generation)
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -1931,27 +1912,7 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
-
-    #[test]
-    fn fill_line_is_due_once_per_interval() {
-        let next = std::sync::atomic::AtomicU64::new(0);
-        assert!(due(&next, 10, 300_000));
-        assert!(!due(&next, 10, 300_000));
-        assert!(!due(&next, 300_009, 300_000));
-        assert!(due(&next, 300_010, 300_000));
-        assert!(!due(&next, 300_011, 300_000));
-    }
-
-    #[test]
-    fn fill_text_names_counts_and_cap() {
-        let full = fill_text(SHAPES as u64, 1 << 20, 1 << 20, 42);
-        assert!(full.contains(&format!("shapes {SHAPES} of {SHAPES} (100.0%)")), "{full}");
-        assert!(full.contains("entries without a resource 1048576 (cap 1048576)"), "{full}");
-        assert!(full.ends_with("since the last line: 42"), "{full}");
-        let empty = fill_text(0, 0, 0, 0);
-        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
-    }
+    use super::{normalize_placed_desc, shape_of};
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

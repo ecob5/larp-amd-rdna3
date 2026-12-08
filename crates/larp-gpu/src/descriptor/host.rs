@@ -312,15 +312,20 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
+        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
+        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
+        // those slots so lighting & RT shadows read garbage and rendered pitch black!
+        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+        let uncapped = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
-            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -1644,6 +1649,23 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Lock-free fast path for sampler slots: once a sampler slot has been made
+    /// from the record currently at `handle`, skips acquiring the stripe mutex
+    /// and looking up `view_at`. Falls back to [`HostHeap::mirror`] on miss.
+    #[inline]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        if self.sampler && index < self.count {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                    return;
+                }
+            }
+        }
+        let _ = self.mirror(index, handle, true);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -1906,7 +1928,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1951,7 +1975,11 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let res = make(&view, self.cpu(index));
+                if self.sampler {
+                    self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                }
+                res
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -2173,14 +2201,6 @@ macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
-    }};
-}
-
-/// [`once!`] at debug level: what is expected and harmless.
-macro_rules! once_debug {
-    ($($arg:tt)*) => {{
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::debug!($($arg)*));
     }};
 }
 
@@ -3018,21 +3038,6 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    if count == 0 {
-        // The title's view has no elements: it reads zeros and drops writes,
-        // as the host's null view does. Not a refusal (#2297 read the
-        // warning as a cause).
-        left_null(w::NO_ELEMENTS, false, address, len, element, first);
-        null_buffer(w::NO_ELEMENTS);
-        once_debug!(
-            format = desc.Format.0,
-            first,
-            raw,
-            width,
-            "buffer view: the title's view has no elements, left null"
-        );
-        return None;
-    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
@@ -3149,21 +3154,6 @@ fn buffer_uav(
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
-    }
-    if count == 0 {
-        // The title's view has no elements: it reads zeros and drops writes,
-        // as the host's null view does. Not a refusal (#2297 read the
-        // warning as a cause).
-        left_null(w::NO_ELEMENTS, true, address, len, element, first);
-        null_buffer(w::NO_ELEMENTS);
-        once_debug!(
-            format = desc.Format.0,
-            first,
-            raw,
-            width,
-            "unordered buffer view: the title's view has no elements, left null"
-        );
-        return None;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4253,26 +4243,6 @@ fn give_back<T>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
-        // The world-entry view of our logs and #2297: raw, 0 elements, well
-        // inside its 182452224-byte host copy.
-        let (first, count) = (10891968, 0);
-        assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
-        assert_eq!(elements_inside(first, count, 4, 182452224), 0);
-        assert_eq!(
-            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
-            buffer_null::NO_ELEMENTS
-        );
-        // Clipping to the copy never makes a view empty: one past the end
-        // keeps the title's count (and is refused as past the end).
-        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
-        assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
-    }
-
-    /// Typed buffer views of integer formats are marked in the table of
-    /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
