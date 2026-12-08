@@ -362,14 +362,14 @@ fn compile(
     if let Some(define) = define {
         command.arg(format!("-D{define}"));
     }
+    // Keep nested FidelityFX includes short enough for Windows DXC.
     let run = command
+        .current_dir(fsr3)
         .arg("-I")
-        .arg(fsr3.join("include/gpu"))
+        .arg("include/gpu")
         .arg("-Fo")
         .arg(to)
-        .arg(fsr3.join(format!(
-            "internal/shaders/ffx_frameinterpolation_{shader}.hlsl"
-        )))
+        .arg(format!("internal/shaders/ffx_frameinterpolation_{shader}.hlsl"))
         .output()
         .map_err(|e| {
             format!(
