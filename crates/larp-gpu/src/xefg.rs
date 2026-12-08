@@ -31,8 +31,11 @@ const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 const RV_ONLY_NOW: u32 = 1;
+const UI_MODE_AUTO: u32 = 0;
 const UI_MODE_NONE: u32 = 1;
-const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
+
+#[cfg(test)]
+mod hud_probe;
 const LOG_WARNING: u32 = 2;
 const XELL_SIMULATION_START: u32 = 0;
 const XELL_SIMULATION_END: u32 = 1;
@@ -301,13 +304,26 @@ pub(crate) fn dispatch_matrices(
 pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub motion: &'a ID3D12Resource,
-    pub hudless: Option<(&'a ID3D12Resource, [u32; 2])>,
+    pub hudless: Option<(&'a ID3D12Resource, [u32; 2], &'static str)>,
     pub render: [u32; 2],
     pub view: [f32; 16],
     pub projection: [f32; 16],
     pub jitter: [f32; 2],
     pub motion_scale: [f32; 2],
     pub reset: bool,
+}
+
+fn ui_mode(can_toggle_composition: bool) -> u32 {
+    // AUTO lets the SDK choose the composition mode from the inputs actually
+    // tagged this frame. BACKBUFFER_HUDLESS requires a tag even with UI composition off.
+    if can_toggle_composition { UI_MODE_AUTO } else { UI_MODE_NONE }
+}
+
+#[cfg(test)]
+#[test]
+fn hudless_init_allows_frames_without_a_hudless_tag() {
+    assert_eq!(ui_mode(true), 0); // XEFG_SWAPCHAIN_UI_MODE_AUTO
+    assert_eq!(ui_mode(false), 1); // XEFG_SWAPCHAIN_UI_MODE_NONE
 }
 
 // On a rejected toggle, keep the last known SDK state and retry on the next frame.
@@ -653,11 +669,7 @@ impl Presentation {
             temp_texture_heap: null_mut(),
             texture_heap_offset: 0,
             pipeline_library: null_mut(),
-            ui_mode: if api.set_ui_composition.is_some() {
-                UI_MODE_BACKBUFFER_HUDLESS
-            } else {
-                UI_MODE_NONE
-            },
+            ui_mode: ui_mode(api.set_ui_composition.is_some()),
         };
         let mut chain = null_mut();
         // SAFETY: the API is loaded and owns its proxy; inputs are live native objects.
@@ -733,6 +745,8 @@ impl Presentation {
         // releasing the proxy and destroying the context. On non-Intel GPUs the SDK
         // also schedules paced presents on its own queue. This fence covers the
         // application's resource-tagging lists and SDK work on the initialization queue.
+        // The SDK owns the internal queue's resize and destruction work, with no
+        // application fence for that queue. Release the proxy before destroying XeFG.
         // https://github.com/intel/xess/blob/v3.0.2/samples/basic_sample_frame_generation/basic_sample.cpp#L1391
         let queue = &self.queue;
         let fence = &self.fence;
@@ -816,7 +830,7 @@ impl Presentation {
                 incoming_state: D3D12_RESOURCE_STATE_COPY_SOURCE.0,
             };
             // RV_ONLY_NOW records a copy of the HUD-less texture on this list.
-            let has_hudless = input.hudless.is_some_and(|(resource, size)| {
+            let has_hudless = input.hudless.is_some_and(|(resource, size, _)| {
                 // SAFETY: the caller transitioned and retained this texture for the list.
                 let code = unsafe {
                     (self.api.tag_resource)(
@@ -872,6 +886,13 @@ impl Presentation {
                 code
             };
             if code == SUCCESS && ui_changed.is_some() && self.enable(true) {
+                if ui_changed == Some(true) {
+                    let source = input.hudless.filter(|_| has_hudless).map(|(_, _, source)| source);
+                    tracing::info!(
+                        source = source.unwrap_or("composited back buffer"),
+                        "XeFG: UI composition changed"
+                    );
+                }
                 if !self.logged_inputs {
                     tracing::info!(render = ?input.render, "XeFG: frame inputs accepted");
                     self.logged_inputs = true;

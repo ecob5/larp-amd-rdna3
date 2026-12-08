@@ -17664,9 +17664,25 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
-                }
+            }
+            if let Some(xefg) = p.xefg.as_mut() {
+                use crate::dlssfg::XefgHudless;
+                let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
+                let hudless = hudless
+                    .filter(|texture| {
+                        let desc = texture.GetDesc();
+                        whole && desc.Width == u64::from(width) && desc.Height == height && desc.Format == format
+                    })
+                    .map(XefgHudless::Captured)
+                    .or_else(|| {
+                        // Copy the swap-chain-sized scene before the title's later planes
+                        // are blended. The SDK records that copy on this same list.
+                        (!over.is_empty()).then_some(XefgHudless::BeforeSeparatePlanes(&back))
+                    });
+                crate::dlssfg::tag_xefg(xefg, copy, frame, [width, height], read_now || stretched, hudless);
+            }
+            for plane in &over {
+                crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -17697,15 +17713,6 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
-            if let Some(xefg) = p.xefg.as_mut() {
-                let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
-                let hudless = hudless.filter(|texture| {
-                    // The captured scene has to match the back buffer before any UI.
-                    let desc = texture.GetDesc();
-                    whole && desc.Width == u64::from(width) && desc.Height == height && desc.Format == format
-                });
-                crate::dlssfg::tag_xefg(xefg, copy, frame, [width, height], read_now || stretched, hudless);
-            }
             copy.close();
             let flown = match slot {
                 Some(i) => {

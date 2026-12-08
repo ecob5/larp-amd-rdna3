@@ -1147,6 +1147,12 @@ impl View {
     }
 }
 
+/// The source of a pre-overlay image on the present list.
+pub(crate) enum XefgHudless<'a> {
+    Captured(Arc<ID3D12Resource>),
+    BeforeSeparatePlanes(&'a ID3D12Resource),
+}
+
 /// Consume the inputs from the upscaler dispatch that was actually submitted.
 pub(crate) fn tag_xefg(
     presenter: &mut crate::xefg::Presentation,
@@ -1154,7 +1160,7 @@ pub(crate) fn tag_xefg(
     frame: u64,
     output: [u32; 2],
     plain: bool,
-    hudless: Option<std::sync::Arc<ID3D12Resource>>,
+    hudless: Option<XefgHudless<'_>>,
 ) {
     let inputs = held(&SUBMITTED).take();
     let view = inputs.as_ref().filter(|_| asked() > 0 && !plain).and_then(|input| {
@@ -1192,17 +1198,27 @@ pub(crate) fn tag_xefg(
     // SAFETY: the list is open. Both copies are left in INPUT_REST by the
     // submitted dispatch, and the SDK returns them to their incoming state.
     unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, INPUT_REST, copy_source))) };
-    let hudless = hudless.filter(|_| crate::xefg::hudless_wanted());
-    if let Some(texture) = hudless.as_deref() {
-        // SAFETY: HUD capture leaves its reserved texture in COPY_DEST on this queue.
+    let hudless = hudless.filter(|_| crate::hudless::wanted() && crate::xefg::hudless_wanted());
+    let hudless_resource = match &hudless {
+        Some(XefgHudless::Captured(texture)) => {
+            Some((texture.as_ref(), D3D12_RESOURCE_STATE_COPY_DEST, "single-plane capture"))
+        }
+        Some(XefgHudless::BeforeSeparatePlanes(back)) => {
+            Some((*back, D3D12_RESOURCE_STATE_RENDER_TARGET, "before separate title planes"))
+        }
+        None => None,
+    };
+    if let Some((texture, state, _)) = hudless_resource {
+        // SAFETY: HUD capture leaves its texture in COPY_DEST, or the present list
+        // has prepared its back buffer as a render target for the title planes.
         unsafe {
-            list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, copy_source)]);
+            list.list.ResourceBarrier(&[transition(texture, state, copy_source)]);
         }
     }
     presenter.before_present(&list.list, frame, Some(crate::xefg::Frame {
         depth: textures[0],
         motion: textures[1],
-        hudless: hudless.as_deref().map(|texture| (texture, output)),
+        hudless: hudless_resource.map(|(texture, _, source)| (texture, output, source)),
         render: inputs.render,
         view,
         projection,
@@ -1210,11 +1226,14 @@ pub(crate) fn tag_xefg(
         motion_scale: inputs.vectors_scale,
         reset: inputs.reset,
     }));
-    if let Some(texture) = hudless {
-        // SAFETY: restore the capture state and retain the pool reservation until the list is retired.
+    if let Some((texture, state, _)) = hudless_resource {
+        // SAFETY: the SDK records its copy now and returns the resource to COPY_SOURCE.
         unsafe {
-            list.list.ResourceBarrier(&[transition(&texture, copy_source, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.ResourceBarrier(&[transition(texture, copy_source, state)]);
         }
+    }
+    if let Some(XefgHudless::Captured(texture)) = hudless {
+        // The pool reservation must survive until the tagging list retires.
         list.hold(Box::new(texture));
     }
     // SAFETY: restore both textures for their next use by the upscaler.
