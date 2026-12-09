@@ -330,7 +330,7 @@
         "setting.fov_third_vehicle.label": "FOV: terza persona, veicolo",
         "setting.frame_generation.about": "Immagini generate tra i frame del gioco: da una a cinque per ognuno (da 2x a 6x; FSR e DittoSR ne fanno una). Richiede upscaling DLSS, FSR o DittoSR.",
         "setting.frame_generation.label": "Generazione di frame",
-        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
+        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). XeFG 2x è sperimentale su Windows nativo con GPU AMD. Riavvia dopo aver attivato o disattivato XeFG.",
         "setting.frame_generator.label": "Generatore di frame",
         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
         "setting.frame_rate.label": "Limite di frame rate",
@@ -433,6 +433,7 @@
         "setting.start_reason.no_update_hook": "nessun hook della condizione di aggiornamento del gestore impostazioni",
         "setting.start_reason.no_upscaler_or_reset": "non ci sono né DLSS né FSR, oppure manca un hook del reset dei frame del gioco",
         "setting.start_reason.resolution": "il gioco crea la sua finestra e i suoi back buffer a questa dimensione una sola volta, all'avvio",
+        "setting.start_reason.xefg": "passare a XeFG o a un altro generatore richiede di ricreare la swap chain",
         "setting.subsurface_scatter_quality.about": "Qualità della diffusione sotto la superficie (pelle e simili).",
         "setting.subsurface_scatter_quality.label": "Diffusione sotto la superficie",
         "setting.sync_interval.about": "Aggiornamenti dello schermo per frame; imposta il frame rate solo mentre il limite di frame rate è 0.",
@@ -561,6 +562,10 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "status.xefg_active": "XeFG è attivo ({0}x).",
+        "status.xefg_fallback": "XeFG non è disponibile. I frame vengono presentati senza generazione.",
+        "status.xefg_starting": "La swap chain di XeFG non è ancora inizializzata.",
+        "status.xefg_waiting": "XeFG è in attesa di dati compatibili dall'upscaler."
     }
 }
