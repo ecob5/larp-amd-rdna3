@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import support
@@ -225,6 +226,21 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(md_path.is_file())
         support.assert_valid_report(self, json.loads(report_path.read_text(encoding="utf-8")))
 
+    def test_unreadable_csv_still_writes_a_report(self):
+        # PresentMon can still hold the CSV open (a sharing violation on Windows).
+        real = analyze.read_text
+
+        def read_text(path):
+            if path.name.endswith(".presentmon.csv"):
+                raise PermissionError(13, "The process cannot access the file", str(path))
+            return real(path)
+
+        with mock.patch.object(analyze, "read_text", read_text):
+            code, report, _, _ = self.run_case()
+        self.assertEqual(code, 2)
+        self.assertIsNotNone(report)
+        self.assertIn("csv_unreadable", report["flags"])
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):
@@ -241,6 +257,23 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
 
+    def test_crash_exit_code_as_larp_logs_it(self):
+        # The lines larp writes (larp-hle's kernel module), coloured as a redirected log keeps them.
+        for line, expected in (
+            "2026-12-06T12:00:30.000000Z \x1b[32m INFO\x1b[0m \x1b[2mlarp_hle::modules::kernel\x1b[0m\x1b[2m:\x1b[0m "
+            "title: exits \x1b[3mcode\x1b[0m\x1b[2m=\x1b[0m-1073741819 \x1b[3mfrom\x1b[0m\x1b[2m=\x1b[0mtitle+0x1234\n",
+            -1073741819,
+        ), (
+            "2026-12-06T12:00:30.000000Z  INFO larp_hle::modules::kernel: title: terminates the process "
+            "code=3221226505 from=title+0x1234\n",
+            -1073740791,
+        ):
+            with self.subTest(expected=expected):
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG.replace("title exited with 0\n", "") + line)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                self.assertEqual(report["capture"]["title_exit_code"], expected)
+
     def test_device_removal_in_log(self):
         log = support.GOOD_LOG + "host GPU device removed after a submission of 3 lists; device removed: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)\n"
         code, report, _, _ = self.run_case(log_text=log)
@@ -248,12 +281,34 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertIn("device_removed", report["flags"])
 
+    def test_device_removal_in_larp_gpu_wording(self):
+        for line in (
+            "2026-12-06T12:00:30.000000Z ERROR larp_gpu::draw: host device: removed while buffer views of the heap "
+            "were made; one of: [] why=\"The GPU device instance has been reset (0x887A0007)\" slot=12\n",
+            "2026-12-06T12:00:30.000000Z ERROR larp_gpu::host: device removal: 3 flights sent ahead\n",
+        ):
+            with self.subTest(line=line):
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG + line)
+                self.assertEqual(code, 1)
+                self.assertIn("device_removed", report["flags"])
+
     def test_device_removal_exit_code_in_log(self):
         log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270523")
         code, report, _, _ = self.run_case(log_text=log)
         self.assertEqual(code, 1)
         self.assertIn("device_removed", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -2005270523)
+
+    def test_title_abort_or_terminate_is_crash(self):
+        for line in (
+            "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: aborts from=title+0x1234\n",
+            "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: calls terminate from=title+0x1234\n",
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
 
     def test_unhandled_exception_is_crash(self):
         log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"
@@ -279,6 +334,22 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
+
+    def test_device_hung_exit_code_is_device_removal(self):
+        # 0x887A0006 DXGI_ERROR_DEVICE_HUNG, the code docs/troubleshooting-and-crashes.md lists for a hang.
+        summary = support.make_summary(title_exit_code=-2005270522)
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270522")
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertIn("device_removed", report["flags"])
+
+    def test_unsupported_is_no_device_removal(self):
+        # 0x887A0004 DXGI_ERROR_UNSUPPORTED was listed in place of DEVICE_HUNG.
+        summary = support.make_summary(title_exit_code=-2005270524)
+        _, report, _, _ = self.run_case(summary=summary)
+        self.assertNotIn("device_removed", report["flags"])
 
     def test_title_exit_code_in_summary_is_device_removal(self):
         summary = support.make_summary(title_exit_code=-2005270523)
@@ -456,6 +527,22 @@ class AnalyzeTests(unittest.TestCase):
                      r"C:\Users\[jane]\x", "C:/Users/Smith,Jane/builds/larp.exe", r"C:\Users\Smith,Jane"):
             out = analyze.redact(text)
             self.assertEqual(out, "<USER>", text)
+
+    def test_an_apostrophe_in_a_name_does_not_end_the_path(self):
+        cases = {
+            r"C:\Users\O'Brien\Larp\logs\play.log": "<USER>",
+            "C:/Users/O'Brien/Larp": "<USER>",
+            r"D:\Bob's Games\larp\cache": "<PATH>",
+            "/home/o'brien/larp/cache": "<USER>",
+            # A quote that closes a quoted path still ends it.
+            r"'C:\Users\alice\x' --next": "'<USER>' --next",
+            r"log at 'D:\private\x'.": "log at '<PATH>'.",
+        }
+        for text, want in cases.items():
+            out = analyze.redact(text)
+            self.assertEqual(out, want, text)
+            for part in ("Brien", "brien", "Bob", "Games", "alice", "private"):
+                self.assertNotIn(part, out, text)
 
     def test_absolute_paths_are_redacted_whole(self):
         cases = {
@@ -646,6 +733,63 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(code, expected_code)
                 self.assertEqual(report["status"], expected_status)
                 support.validate(report, schema)
+
+
+    def test_complete_summary_does_not_iterate_frame_intervals(self):
+        class NoIterList(list):
+            def __iter__(self):
+                raise AssertionError("complete summary must not scan frame intervals")
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 35.0,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        metrics = analyze.compute_metrics(summary, NoIterList([16.7]))
+        self.assertEqual(metrics["fps"], 60.0)
+        self.assertEqual(metrics["p95_ms"], 18.0)
+        self.assertEqual(metrics["max_ms"], 35.0)
+
+    def test_missing_hitch_counts_do_not_require_sorting(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 600.0,
+            "frames_over_250ms": None,
+            "frames_over_500ms": None,
+            "frames_over_1000ms": None,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [16.7, 250.1, 600.0])
+        self.assertEqual(metrics["frames_over_250ms"], 2)
+        self.assertEqual(metrics["frames_over_500ms"], 1)
+        self.assertEqual(metrics["frames_over_1000ms"], 0)
+
+    def test_missing_max_does_not_require_sorting_when_percentiles_exist(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": None,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [33.0, 16.0, 50.0])
+        self.assertEqual(metrics["max_ms"], 50.0)
 
 
 if __name__ == "__main__":
